@@ -7,7 +7,7 @@ The existing C# VbaDoctor remains the production reference implementation. This 
 ## Requirements
 
 - Windows x64
-- .NET 8 SDK
+- .NET 10 SDK
 - Microsoft Office for future COM integration
 
 ## Build
@@ -19,7 +19,7 @@ dotnet build VbaDoctorVB.sln
 ## Run
 
 ```powershell
-dotnet .\src\VbaDoctorVB\bin\Debug\net8.0-windows\VbaDoctorVB.dll
+dotnet .\src\VbaDoctorVB\bin\Debug\net10.0-windows\VbaDoctorVB.dll
 ```
 
 The server reads one JSON-RPC request per line from standard input and writes responses to standard output. Diagnostic output must go to standard error so that the MCP stream remains valid.

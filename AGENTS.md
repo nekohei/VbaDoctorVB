@@ -2,13 +2,13 @@
 
 ## Project
 
-VbaDoctorVB is a VB.NET / .NET 8 Windows MCP server for Excel and Access VBA automation. It is an independent experimental implementation inspired by the C# VbaDoctor project.
+VbaDoctorVB is a VB.NET / .NET 10 Windows MCP server for Excel and Access VBA automation. It is an independent experimental implementation inspired by the C# VbaDoctor project.
 
 ## Boundaries
 
 - Keep this repository independent from the C# VbaDoctor repository.
 - Do not modify sibling repositories while working here.
-- Target Windows x64 and `net8.0-windows`.
+- Target Windows x64 and `net10.0-windows`.
 - Use MCP over stdio. Never write logs or diagnostics to standard output.
 - Expose only PascalCase tool names and arguments.
 
