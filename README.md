@@ -8,7 +8,7 @@ The existing C# VbaDoctor remains the production reference implementation. This 
 
 - Windows x64
 - .NET 10 SDK
-- Microsoft Office for future COM integration
+- Microsoft Excel for Excel COM tools
 
 ## Build
 
@@ -24,8 +24,57 @@ dotnet .\src\VbaDoctorVB\bin\Debug\net10.0-windows\VbaDoctorVB.dll
 
 The server reads one JSON-RPC request per line from standard input and writes responses to standard output. Diagnostic output must go to standard error so that the MCP stream remains valid.
 
-## Current MCP tool
+## Current MCP tools
 
 - `ServerStatus`: returns the server version, VB.NET runtime, operating system, and process ID.
+- `StartComWorker`: starts the owned COM Worker child process and verifies JSON Lines communication.
+- `ComWorkerStatus`: checks the current owned COM Worker process.
+- `StopComWorker`: gracefully stops the owned COM Worker process.
+- `OpenWorkbook`: opens a workbook in a new Excel process owned by VbaDoctorVB.
+- `ListOpenFiles`: lists workbooks opened by the owned Excel process.
+- `CloseFile`: closes an owned workbook, optionally saving changes.
+- `ExcelProcessStatus`: reports the owned Excel PID and open workbooks.
+- `RecoverExcel`: recovers an owned Excel process without terminating it by default when open-workbook state is unknown or workbooks remain open.
+- `ListVbaModules`: lists VBA components in an open Excel workbook.
+- `GetVbaCode`: reads the code in a VBA component.
+- `SetVbaCode`: replaces the code in a VBA component.
+- `AddVbaModule`: adds a standard or class module.
+- `RemoveVbaModule`: removes a non-document VBA component.
+- `CheckDialog`: reports native dialogs owned by VbaDoctorVB's Excel process.
+- `RunMacro`: runs an Excel VBA macro and returns a request ID when execution continues beyond the requested wait.
+- `GetMacroResult`: returns the current result of an asynchronous macro request.
+- `CompileVbaProject`: compiles an Excel VBA project through the VBE, using UI Automation with a SendKeys fallback.
+- `SyncToSource`: exports VBA components as CP932 source files that can be imported into the VBE manually.
+- `SyncFromSource`: converts UTF-8 source files to CP932 temporary files and imports them into a workbook.
+- `ApplyVbaSourceToWorkbook`: applies a source directory to an existing workbook, with optional ASCII temporary-file handling.
+- `CreateWorkbookFromVbaSource`: creates a new `.xlsm` from a VBA source directory without overwriting an existing file.
+- `CheckEncoding`: reports source encodings and characters that cannot be represented in CP932.
+- `CheckVbaGitAttributes`: checks the standard VBA `.gitattributes` rules.
+- `EnsureVbaGitAttributes`: creates or updates the standard VBA `.gitattributes` rules while preserving unrelated lines.
+- `CreateWorkbookVersion`: copies the saved workbook into local version history.
+- `ListWorkbookVersions`: lists locally retained workbook versions.
+- `RestoreWorkbookVersion`: backs up the current workbook and restores a selected local version.
+
+Excel COM automation runs only in the child Worker. It creates a new Excel process and never attaches to an arbitrary existing Excel process. The Worker reports its Excel PID immediately after creation and monitors the parent MCP process. The parent records the PID with the process name and start time so that PID reuse cannot target an unrelated process.
+
+The core Excel tool contract follows the C# reference: `OpenWorkbook.FilePath`, optional `EnableMacros` (default `true`), `CloseFile.FileName`, and optional `Save` (default `true`). A timeout or transport failure terminates the Worker but retains the recorded Excel process for explicit recovery instead of automatically discarding potentially unsaved work. Stopping the Worker normally closes any remaining owned workbooks without saving changes.
+
+The VBA component tools require Excel's normal permission to access the VBA project object model. VbaDoctorVB does not change that Office trust setting.
+
+`SyncToSource` keeps `.bas`, `.cls`, `.frm`, and `.dcm` files in CP932 so they can be imported into the VBE manually. UserForm `.frx` files remain binary. Existing source files that no longer correspond to workbook components are reported as `orphaned` and are not deleted automatically. The standard `.gitattributes` rules use `working-tree-encoding=CP932`: VBA text stays CP932 with CRLF in the working tree, while Git stores its normalized text representation as UTF-8 in the index.
+
+`SyncFromSource`, `ApplyVbaSourceToWorkbook`, and `CreateWorkbookFromVbaSource` reject text that cannot be represented in CP932 before handing source files to the VBE. Document-module `.dcm` files update the matching workbook or worksheet code module instead of replacing that component. New workbooks must use the `.xlsm` extension and existing destination files are never overwritten.
+
+While a Worker command is running, the parent checks owned Excel processes for native dialogs every 200 ms. Known VBE reset confirmation dialogs are clicked only when `ConfirmKnownVbeDialogs` is explicitly enabled. An unknown VBA dialog terminates the Worker while retaining the owned Excel PID for inspection or explicit recovery.
+
+## Local workbook versions
+
+Workbook binaries are stored under `<repository>/.vba-doctor/versions` and are automatically excluded from Git. Version files use the original workbook name and local timestamp:
+
+```text
+MyWorkbook_20261214-153045.xlsm
+```
+
+Only the workbook state already saved on disk is copied. Unsaved Excel changes are not captured. A restore is refused while the target workbook is open or otherwise locked, and the current workbook is retained as a version before replacement.
 
 Tool names and public arguments use PascalCase.

@@ -11,4 +11,20 @@
     <StartupObject>VbaDoctorVB.Program</StartupObject>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\VbaDoctorVB.Worker\VbaDoctorVB.Worker.vbproj"
+                      ReferenceOutputAssembly="false" />
+    <Compile Include="..\VbaDoctorVB.Worker\NativeDialogService.vb"
+             Link="NativeDialogService.vb" />
+  </ItemGroup>
+
+  <Target Name="CopyWorkerOutput" AfterTargets="Build">
+    <ItemGroup>
+      <WorkerOutput Include="..\VbaDoctorVB.Worker\bin\$(Configuration)\net10.0-windows\VbaDoctorVB.Worker.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(WorkerOutput)"
+          DestinationFolder="$(OutDir)worker"
+          SkipUnchangedFiles="true" />
+  </Target>
+
 </Project>

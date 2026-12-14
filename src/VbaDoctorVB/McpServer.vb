@@ -1,5 +1,6 @@
 Imports System
 Imports System.IO
+Imports System.Runtime.ExceptionServices
 Imports System.Runtime.InteropServices
 Imports System.Text.Json
 Imports System.Text.Json.Nodes
@@ -15,6 +16,8 @@ Public NotInheritable Class McpServer
 
     Private ReadOnly _input As TextReader
     Private ReadOnly _output As TextWriter
+    Private ReadOnly _worker As New WorkerProcessClient()
+    Private ReadOnly _workbookVersions As New WorkbookVersionStore()
 
     Public Sub New(input As TextReader, output As TextWriter)
         _input = input
@@ -22,39 +25,51 @@ Public NotInheritable Class McpServer
     End Sub
 
     Public Async Function RunAsync() As Task
-        Do
-            Dim line As String = Await _input.ReadLineAsync().ConfigureAwait(False)
-            If line Is Nothing Then
-                Exit Do
-            End If
+        Dim runError As Exception = Nothing
 
-            If String.IsNullOrWhiteSpace(line) Then
-                Continue Do
-            End If
-
-            Dim response As JsonObject
-            Try
-                Dim requestNode As JsonNode = JsonNode.Parse(line)
-                Dim request As JsonObject = TryCast(requestNode, JsonObject)
-                If request Is Nothing Then
-                    response = CreateError(Nothing, -32600, "Invalid Request")
-                Else
-                    response = HandleRequest(request)
+        Try
+            Do
+                Dim line As String = Await _input.ReadLineAsync().ConfigureAwait(False)
+                If line Is Nothing Then
+                    Exit Do
                 End If
-            Catch ex As JsonException
-                response = CreateError(Nothing, -32700, "Parse error")
-            Catch ex As Exception
-                response = CreateError(Nothing, -32603, ex.Message)
-            End Try
 
-            If response IsNot Nothing Then
-                Await _output.WriteLineAsync(response.ToJsonString(CompactJson)).ConfigureAwait(False)
-                Await _output.FlushAsync().ConfigureAwait(False)
-            End If
-        Loop
+                If String.IsNullOrWhiteSpace(line) Then
+                    Continue Do
+                End If
+
+                Dim response As JsonObject
+                Try
+                    Dim requestNode As JsonNode = JsonNode.Parse(line)
+                    Dim request As JsonObject = TryCast(requestNode, JsonObject)
+                    If request Is Nothing Then
+                        response = CreateError(Nothing, -32600, "Invalid Request")
+                    Else
+                        response = Await HandleRequestAsync(request).ConfigureAwait(False)
+                    End If
+                Catch ex As JsonException
+                    response = CreateError(Nothing, -32700, "Parse error")
+                Catch ex As Exception
+                    response = CreateError(Nothing, -32603, ex.Message)
+                End Try
+
+                If response IsNot Nothing Then
+                    Await _output.WriteLineAsync(response.ToJsonString(CompactJson)).ConfigureAwait(False)
+                    Await _output.FlushAsync().ConfigureAwait(False)
+                End If
+            Loop
+        Catch ex As Exception
+            runError = ex
+        End Try
+
+        Await _worker.DisposeAsync().ConfigureAwait(False)
+
+        If runError IsNot Nothing Then
+            ExceptionDispatchInfo.Capture(runError).Throw()
+        End If
     End Function
 
-    Private Shared Function HandleRequest(request As JsonObject) As JsonObject
+    Private Async Function HandleRequestAsync(request As JsonObject) As Task(Of JsonObject)
         Dim methodNode As JsonNode = request("method")
         Dim methodName As String = If(methodNode Is Nothing, String.Empty, methodNode.GetValue(Of String)())
         Dim id As JsonNode = CloneNode(request("id"))
@@ -69,7 +84,7 @@ Public NotInheritable Class McpServer
             Case "tools/list"
                 Return CreateResult(id, CreateToolsList())
             Case "tools/call"
-                Return CreateResult(id, CallTool(request))
+                Return CreateResult(id, Await CallToolAsync(request).ConfigureAwait(False))
             Case Else
                 If id Is Nothing Then
                     Return Nothing
@@ -112,25 +127,489 @@ Public NotInheritable Class McpServer
 
         Dim tools As New JsonArray()
         tools.Add(tool)
+        tools.Add(CreateToolDefinition("StartComWorker", "COM Worker子プロセスを起動し、疎通を確認します。"))
+        tools.Add(CreateToolDefinition("ComWorkerStatus", "COM Worker子プロセスの実行状態を取得します。"))
+        tools.Add(CreateToolDefinition("StopComWorker", "VbaDoctorVBが起動したCOM Worker子プロセスを終了します。"))
+        tools.Add(CreateToolDefinition(
+            "OpenWorkbook",
+            "VbaDoctorVB専用の新しいExcelプロセスでブックを開きます。既存Excelには接続しません。",
+            {"FilePath"},
+            {"EnableMacros"}))
+        tools.Add(CreateToolDefinition(
+            "ListOpenFiles",
+            "VbaDoctorVBが所有するExcelで開いているブックを一覧します。"))
+        tools.Add(CreateToolDefinition(
+            "CloseFile",
+            "VbaDoctorVBが開いた指定ブックを閉じます。",
+            {"FileName"},
+            {"Save"}))
+        tools.Add(CreateToolDefinition(
+            "ExcelProcessStatus",
+            "VbaDoctorVBが起動したExcelプロセスと開いているブックを確認します。"))
+        tools.Add(CreateToolDefinition(
+            "RecoverExcel",
+            "VbaDoctorVBが起動したExcelを復旧します。開いているブックがある場合は既定で終了しません。",
+            Array.Empty(Of String)(),
+            {"KillEvenWithOpenWorkbooks"}))
+        tools.Add(CreateToolDefinition(
+            "ListVbaModules",
+            "ExcelブックのVBAプロジェクト内にあるモジュールを一覧します。",
+            {"FileName"}))
+        tools.Add(CreateToolDefinition(
+            "GetVbaCode",
+            "Excelブックの指定VBAモジュールからコードを取得します。",
+            {"FileName", "ModuleName"}))
+        tools.Add(CreateToolDefinition(
+            "SetVbaCode",
+            "Excelブックの指定VBAモジュールのコードを上書きします。",
+            {"FileName", "ModuleName", "Code"}))
+        tools.Add(CreateToolDefinition(
+            "AddVbaModule",
+            "Excelブックに標準モジュールまたはクラスモジュールを追加します。",
+            {"FileName", "ModuleName"},
+            optionalStringArguments:={"ModuleType", "Code"}))
+        tools.Add(CreateToolDefinition(
+            "RemoveVbaModule",
+            "ExcelブックからVBAモジュールを削除します。ドキュメントモジュールは削除できません。",
+            {"FileName", "ModuleName"}))
+        tools.Add(CreateToolDefinition(
+            "CheckDialog",
+            "VbaDoctorVBが所有するExcelプロセスのダイアログを確認します。"))
+        tools.Add(CreateToolDefinition(
+            "RunMacro",
+            "ExcelブックのVBAマクロを実行します。実行継続時はRequestIdを返します。",
+            {"FileName", "MacroName"},
+            {"ConfirmKnownVbeDialogs"},
+            numberArguments:={"Timeout", "DoctorTimeout"},
+            stringArrayArguments:={"Arguments"}))
+        tools.Add(CreateToolDefinition(
+            "GetMacroResult",
+            "RunMacroが返したRequestIdの実行結果を取得します。",
+            {"RequestId"}))
+        tools.Add(CreateToolDefinition(
+            "CompileVbaProject",
+            "ExcelブックのVBAプロジェクトをVBEでコンパイルします。",
+            {"FileName"},
+            {"ConfirmKnownVbeDialogs"},
+            numberArguments:={"DoctorTimeout"}))
+        tools.Add(CreateToolDefinition(
+            "SyncToSource",
+            "ExcelブックのVBAモジュールをCP932のソースファイルとしてフォルダへ出力します。",
+            {"FilePath", "DestinationDirectory"},
+            {"CloseAfter"}))
+        tools.Add(CreateToolDefinition(
+            "SyncFromSource",
+            "CP932またはUTF-8のVBAソースをExcelブックへインポートします。",
+            {"FilePath", "SourceDirectory"},
+            {"CloseAfter", "ConfirmKnownVbeDialogs"}))
+        tools.Add(CreateToolDefinition(
+            "ApplyVbaSourceToWorkbook",
+            "VBAソースをExcelブックへ安全寄りに適用する推奨入口です。",
+            {"FilePath", "SourceDirectory"},
+            {"CloseAfterApply", "UseAsciiTempPath", "ConfirmKnownVbeDialogs"}))
+        tools.Add(CreateToolDefinition(
+            "CreateWorkbookFromVbaSource",
+            "VBAソースフォルダから新しいマクロ有効Excelブックを作成します。既存ファイルは上書きしません。",
+            {"FilePath", "SourceDirectory"},
+            {"UseAsciiTempPath", "ConfirmKnownVbeDialogs"}))
+        tools.Add(CreateToolDefinition(
+            "CheckEncoding",
+            "VBAソースファイルの文字コードとCP932へ変換可能かを検査します。",
+            {"SourceDirectory"}))
+        tools.Add(CreateToolDefinition(
+            "CheckVbaGitAttributes",
+            "VBA向け.gitattributes標準設定を検査します。",
+            {"ProjectDirectory"}))
+        tools.Add(CreateToolDefinition(
+            "EnsureVbaGitAttributes",
+            "VBA向け.gitattributes標準設定を作成または更新します。",
+            {"ProjectDirectory"},
+            {"OverwriteManagedPatterns"}))
+        tools.Add(CreateToolDefinition(
+            "CreateWorkbookVersion",
+            "保存済みブック本体を、Git管理外のローカル履歴へ日時付き別名で保存します。",
+            {"WorkbookPath", "RepositoryPath"}))
+        tools.Add(CreateToolDefinition(
+            "ListWorkbookVersions",
+            "ローカルに保存されたブック本体のバージョン一覧を取得します。",
+            {"RepositoryPath"}))
+        tools.Add(CreateToolDefinition(
+            "RestoreWorkbookVersion",
+            "現在のブックを自動退避した後、指定バージョンのブック本体を復元します。",
+            {"WorkbookPath", "VersionPath", "RepositoryPath"}))
 
         Dim result As New JsonObject()
         result("tools") = tools
         Return result
     End Function
 
-    Private Shared Function CallTool(request As JsonObject) As JsonObject
+    Private Shared Function CreateToolDefinition(name As String, description As String) As JsonObject
+        Dim inputSchema As New JsonObject From {
+            {"type", "object"},
+            {"properties", New JsonObject()},
+            {"additionalProperties", False}
+        }
+
+        Return New JsonObject From {
+            {"name", name},
+            {"description", description},
+            {"inputSchema", inputSchema}
+        }
+    End Function
+
+    Private Shared Function CreateToolDefinition(
+        name As String,
+        description As String,
+        requiredArguments As String(),
+        Optional booleanArguments As String() = Nothing,
+        Optional optionalStringArguments As String() = Nothing,
+        Optional numberArguments As String() = Nothing,
+        Optional stringArrayArguments As String() = Nothing) As JsonObject
+
+        Dim properties As New JsonObject()
+        Dim required As New JsonArray()
+        For Each argumentName As String In requiredArguments
+            properties(argumentName) = New JsonObject From {
+                {"type", "string"}
+            }
+            required.Add(argumentName)
+        Next
+        If booleanArguments IsNot Nothing Then
+            For Each argumentName As String In booleanArguments
+                properties(argumentName) = New JsonObject From {
+                    {"type", "boolean"}
+                }
+            Next
+        End If
+        If optionalStringArguments IsNot Nothing Then
+            For Each argumentName As String In optionalStringArguments
+                properties(argumentName) = New JsonObject From {
+                    {"type", "string"}
+                }
+            Next
+        End If
+        If numberArguments IsNot Nothing Then
+            For Each argumentName As String In numberArguments
+                properties(argumentName) = New JsonObject From {
+                    {"type", "number"}
+                }
+            Next
+        End If
+        If stringArrayArguments IsNot Nothing Then
+            For Each argumentName As String In stringArrayArguments
+                properties(argumentName) = New JsonObject From {
+                    {"type", "array"},
+                    {"items", New JsonObject From {{"type", "string"}}}
+                }
+            Next
+        End If
+
+        Dim inputSchema As New JsonObject From {
+            {"type", "object"},
+            {"properties", properties},
+            {"required", required},
+            {"additionalProperties", False}
+        }
+
+        Return New JsonObject From {
+            {"name", name},
+            {"description", description},
+            {"inputSchema", inputSchema}
+        }
+    End Function
+
+    Private Async Function CallToolAsync(request As JsonObject) As Task(Of JsonObject)
         Dim parameters As JsonObject = TryCast(request("params"), JsonObject)
         Dim name As String = String.Empty
         If parameters IsNot Nothing AndAlso parameters("name") IsNot Nothing Then
             name = parameters("name").GetValue(Of String)()
         End If
+        Dim arguments As JsonObject = If(
+            parameters Is Nothing,
+            Nothing,
+            TryCast(parameters("arguments"), JsonObject))
 
         Select Case name
             Case "ServerStatus"
                 Return ToolText(CreateServerStatus().ToJsonString(CompactJson), isError:=False)
+            Case "StartComWorker"
+                Return WorkerToolText(Await _worker.StartAsync().ConfigureAwait(False))
+            Case "ComWorkerStatus"
+                Return WorkerToolText(Await _worker.GetStatusAsync().ConfigureAwait(False))
+            Case "StopComWorker"
+                Return WorkerToolText(Await _worker.StopAsync().ConfigureAwait(False))
+            Case "OpenWorkbook"
+                Dim openArguments As New JsonObject From {
+                    {"FilePath", GetRequiredStringArgument(arguments, "FilePath")},
+                    {"EnableMacros", GetOptionalBooleanArgument(arguments, "EnableMacros", True)}
+                }
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "OpenWorkbook",
+                        openArguments,
+                        TimeSpan.FromSeconds(60)).ConfigureAwait(False))
+            Case "ListOpenFiles"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "ListOpenFiles",
+                        Nothing,
+                        TimeSpan.FromSeconds(15)).ConfigureAwait(False))
+            Case "CloseFile"
+                Dim closeArguments As New JsonObject From {
+                    {"FileName", GetRequiredStringArgument(arguments, "FileName")},
+                    {"Save", GetOptionalBooleanArgument(arguments, "Save", True)}
+                }
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "CloseFile",
+                        closeArguments,
+                        TimeSpan.FromSeconds(30)).ConfigureAwait(False))
+            Case "ExcelProcessStatus"
+                Return WorkerToolText(
+                    Await _worker.GetExcelProcessStatusAsync().ConfigureAwait(False))
+            Case "RecoverExcel"
+                Return WorkerToolText(
+                    Await _worker.RecoverExcelAsync(
+                        GetOptionalBooleanArgument(
+                            arguments,
+                            "KillEvenWithOpenWorkbooks",
+                            False)).ConfigureAwait(False))
+            Case "ListVbaModules"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "ListVbaModules",
+                        New JsonObject From {
+                            {"FileName", GetRequiredStringArgument(arguments, "FileName")}
+                        },
+                        TimeSpan.FromSeconds(10)).ConfigureAwait(False))
+            Case "GetVbaCode"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "GetVbaCode",
+                        New JsonObject From {
+                            {"FileName", GetRequiredStringArgument(arguments, "FileName")},
+                            {"ModuleName", GetRequiredStringArgument(arguments, "ModuleName")}
+                        },
+                        TimeSpan.FromSeconds(10)).ConfigureAwait(False))
+            Case "SetVbaCode"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "SetVbaCode",
+                        New JsonObject From {
+                            {"FileName", GetRequiredStringArgument(arguments, "FileName")},
+                            {"ModuleName", GetRequiredStringArgument(arguments, "ModuleName")},
+                            {"Code", GetRequiredStringArgument(arguments, "Code", allowEmpty:=True)}
+                        },
+                        TimeSpan.FromSeconds(15)).ConfigureAwait(False))
+            Case "AddVbaModule"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "AddVbaModule",
+                        New JsonObject From {
+                            {"FileName", GetRequiredStringArgument(arguments, "FileName")},
+                            {"ModuleName", GetRequiredStringArgument(arguments, "ModuleName")},
+                            {"ModuleType", GetOptionalStringArgument(arguments, "ModuleType", "Standard")},
+                            {"Code", GetOptionalStringArgument(arguments, "Code", String.Empty)}
+                        },
+                        TimeSpan.FromSeconds(15)).ConfigureAwait(False))
+            Case "RemoveVbaModule"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "RemoveVbaModule",
+                        New JsonObject From {
+                            {"FileName", GetRequiredStringArgument(arguments, "FileName")},
+                            {"ModuleName", GetRequiredStringArgument(arguments, "ModuleName")}
+                        },
+                        TimeSpan.FromSeconds(15)).ConfigureAwait(False))
+            Case "CheckDialog"
+                Return WorkerToolText(
+                    Await _worker.GetDialogStatusAsync().ConfigureAwait(False))
+            Case "RunMacro"
+                Dim macroArguments As New JsonObject From {
+                    {"FileName", GetRequiredStringArgument(arguments, "FileName")},
+                    {"MacroName", GetRequiredStringArgument(arguments, "MacroName")},
+                    {"Timeout", GetOptionalDoubleArgument(arguments, "Timeout", 10.0)}
+                }
+                If arguments IsNot Nothing AndAlso arguments("Arguments") IsNot Nothing Then
+                    macroArguments("Arguments") = arguments("Arguments").DeepClone()
+                End If
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "RunMacro",
+                        macroArguments,
+                        TimeSpan.FromSeconds(
+                            GetOptionalDoubleArgument(arguments, "DoctorTimeout", 20.0)),
+                        GetOptionalBooleanArgument(
+                            arguments,
+                            "ConfirmKnownVbeDialogs",
+                            False)).ConfigureAwait(False))
+            Case "GetMacroResult"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "GetMacroResult",
+                        New JsonObject From {
+                            {"RequestId", GetRequiredStringArgument(arguments, "RequestId")}
+                        },
+                        TimeSpan.FromSeconds(10)).ConfigureAwait(False))
+            Case "CompileVbaProject"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "CompileVbaProject",
+                        New JsonObject From {
+                            {"FileName", GetRequiredStringArgument(arguments, "FileName")}
+                        },
+                        TimeSpan.FromSeconds(
+                            GetOptionalDoubleArgument(arguments, "DoctorTimeout", 15.0)),
+                        GetOptionalBooleanArgument(
+                            arguments,
+                            "ConfirmKnownVbeDialogs",
+                            False)).ConfigureAwait(False))
+            Case "SyncToSource"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "SyncToSource",
+                        New JsonObject From {
+                            {"FilePath", GetRequiredStringArgument(arguments, "FilePath")},
+                            {"DestinationDirectory", GetRequiredStringArgument(arguments, "DestinationDirectory")},
+                            {"CloseAfter", GetOptionalBooleanArgument(arguments, "CloseAfter", True)}
+                        },
+                        TimeSpan.FromSeconds(45)).ConfigureAwait(False))
+            Case "SyncFromSource"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "SyncFromSource",
+                        New JsonObject From {
+                            {"FilePath", GetRequiredStringArgument(arguments, "FilePath")},
+                            {"SourceDirectory", GetRequiredStringArgument(arguments, "SourceDirectory")},
+                            {"CloseAfter", GetOptionalBooleanArgument(arguments, "CloseAfter", True)}
+                        },
+                        TimeSpan.FromSeconds(45),
+                        GetOptionalBooleanArgument(
+                            arguments,
+                            "ConfirmKnownVbeDialogs",
+                            True)).ConfigureAwait(False))
+            Case "ApplyVbaSourceToWorkbook"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "ApplyVbaSourceToWorkbook",
+                        New JsonObject From {
+                            {"FilePath", GetRequiredStringArgument(arguments, "FilePath")},
+                            {"SourceDirectory", GetRequiredStringArgument(arguments, "SourceDirectory")},
+                            {"CloseAfterApply", GetOptionalBooleanArgument(arguments, "CloseAfterApply", True)},
+                            {"UseAsciiTempPath", GetOptionalBooleanArgument(arguments, "UseAsciiTempPath", False)}
+                        },
+                        TimeSpan.FromSeconds(45),
+                        GetOptionalBooleanArgument(
+                            arguments,
+                            "ConfirmKnownVbeDialogs",
+                            True)).ConfigureAwait(False))
+            Case "CreateWorkbookFromVbaSource"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "CreateWorkbookFromVbaSource",
+                        New JsonObject From {
+                            {"FilePath", GetRequiredStringArgument(arguments, "FilePath")},
+                            {"SourceDirectory", GetRequiredStringArgument(arguments, "SourceDirectory")},
+                            {"UseAsciiTempPath", GetOptionalBooleanArgument(arguments, "UseAsciiTempPath", True)}
+                        },
+                        TimeSpan.FromSeconds(45),
+                        GetOptionalBooleanArgument(
+                            arguments,
+                            "ConfirmKnownVbeDialogs",
+                            True)).ConfigureAwait(False))
+            Case "CheckEncoding"
+                Return ToolText(
+                    VbaSourceEncoding.CheckDirectory(
+                        GetRequiredStringArgument(arguments, "SourceDirectory")).ToJsonString(CompactJson),
+                    isError:=False)
+            Case "CheckVbaGitAttributes"
+                Return ToolText(
+                    VbaGitAttributes.Check(
+                        GetRequiredStringArgument(arguments, "ProjectDirectory")).ToJsonString(CompactJson),
+                    isError:=False)
+            Case "EnsureVbaGitAttributes"
+                Return ToolText(
+                    VbaGitAttributes.Ensure(
+                        GetRequiredStringArgument(arguments, "ProjectDirectory"),
+                        GetOptionalBooleanArgument(
+                            arguments,
+                            "OverwriteManagedPatterns",
+                            True)).ToJsonString(CompactJson),
+                    isError:=False)
+            Case "CreateWorkbookVersion"
+                Return ToolText(
+                    _workbookVersions.CreateVersion(
+                        GetRequiredStringArgument(arguments, "WorkbookPath"),
+                        GetRequiredStringArgument(arguments, "RepositoryPath")).ToJsonString(CompactJson),
+                    isError:=False)
+            Case "ListWorkbookVersions"
+                Return ToolText(
+                    _workbookVersions.ListVersions(
+                        GetRequiredStringArgument(arguments, "RepositoryPath")).ToJsonString(CompactJson),
+                    isError:=False)
+            Case "RestoreWorkbookVersion"
+                Return ToolText(
+                    _workbookVersions.RestoreVersion(
+                        GetRequiredStringArgument(arguments, "WorkbookPath"),
+                        GetRequiredStringArgument(arguments, "VersionPath"),
+                        GetRequiredStringArgument(arguments, "RepositoryPath")).ToJsonString(CompactJson),
+                    isError:=False)
             Case Else
                 Return ToolText($"Unknown tool: {name}", isError:=True)
         End Select
+    End Function
+
+    Private Shared Function GetOptionalBooleanArgument(
+        arguments As JsonObject,
+        argumentName As String,
+        defaultValue As Boolean) As Boolean
+
+        If arguments Is Nothing OrElse arguments(argumentName) Is Nothing Then
+            Return defaultValue
+        End If
+        Return arguments(argumentName).GetValue(Of Boolean)()
+    End Function
+
+    Private Shared Function GetOptionalStringArgument(
+        arguments As JsonObject,
+        argumentName As String,
+        defaultValue As String) As String
+
+        If arguments Is Nothing OrElse arguments(argumentName) Is Nothing Then
+            Return defaultValue
+        End If
+        Return arguments(argumentName).GetValue(Of String)()
+    End Function
+
+    Private Shared Function GetOptionalDoubleArgument(
+        arguments As JsonObject,
+        argumentName As String,
+        defaultValue As Double) As Double
+
+        If arguments Is Nothing OrElse arguments(argumentName) Is Nothing Then
+            Return defaultValue
+        End If
+        Dim value As Double = arguments(argumentName).GetValue(Of Double)()
+        If value <= 0 Then
+            Throw New ArgumentOutOfRangeException(argumentName, "The timeout must be greater than zero.")
+        End If
+        Return value
+    End Function
+
+    Private Shared Function GetRequiredStringArgument(
+        arguments As JsonObject,
+        argumentName As String,
+        Optional allowEmpty As Boolean = False) As String
+        If arguments Is Nothing OrElse arguments(argumentName) Is Nothing Then
+            Throw New ArgumentException($"{argumentName} is required.", argumentName)
+        End If
+
+        Dim value As String = arguments(argumentName).GetValue(Of String)()
+        If Not allowEmpty AndAlso String.IsNullOrWhiteSpace(value) Then
+            Throw New ArgumentException($"{argumentName} is required.", argumentName)
+        End If
+
+        Return value
     End Function
 
     Private Shared Function CreateServerStatus() As JsonObject
@@ -161,6 +640,12 @@ Public NotInheritable Class McpServer
         Return result
     End Function
 
+    Private Shared Function WorkerToolText(response As JsonObject) As JsonObject
+        Dim success As Boolean = response("Success") IsNot Nothing AndAlso
+            response("Success").GetValue(Of Boolean)()
+        Return ToolText(response.ToJsonString(CompactJson), isError:=Not success)
+    End Function
+
     Private Shared Function CreateResult(id As JsonNode, resultNode As JsonNode) As JsonObject
         Dim response As New JsonObject()
         response("jsonrpc") = "2.0"
@@ -184,4 +669,5 @@ Public NotInheritable Class McpServer
     Private Shared Function CloneNode(node As JsonNode) As JsonNode
         Return If(node Is Nothing, Nothing, node.DeepClone())
     End Function
+
 End Class
