@@ -6,12 +6,15 @@ Imports System.Diagnostics
 Imports System.IO
 Imports System.Reflection
 Imports System.Runtime.InteropServices
+Imports System.Text.Json
 Imports System.Text.Json.Nodes
 Imports System.Threading
 Imports System.Threading.Tasks
 
 Public NotInheritable Class ExcelComService
     Implements IDisposable
+
+    Private Const MaximumRangeCellCount As Integer = 10000
 
     Private NotInheritable Class WorkbookEntry
         Public Property WorkbookId As String
@@ -74,9 +77,10 @@ Public NotInheritable Class ExcelComService
         Dim workbooksCollection As Object = Nothing
         Dim originalSecurity As Object = _excelApplication.AutomationSecurity
         Try
-            If enableMacros Then
-                _excelApplication.AutomationSecurity = 1
-            End If
+            ' msoAutomationSecurityLow = 1, msoAutomationSecurityForceDisable = 3.
+            ' Always set the requested mode explicitly; leaving Excel's current mode in
+            ' place does not guarantee that EnableMacros=False is actually safe.
+            _excelApplication.AutomationSecurity = If(enableMacros, 1, 3)
             workbooksCollection = _excelApplication.Workbooks
             workbook = workbooksCollection.Open(resolvedPath)
 
@@ -253,6 +257,118 @@ Public NotInheritable Class ExcelComService
         }
     End Function
 
+    Public Function GetRangeValues(fileName As String, sheetName As String, address As String) As JsonObject
+        Dim worksheets As Object = Nothing
+        Dim worksheet As Object = Nothing
+        Dim cellRange As Object = Nothing
+        Dim rows As Object = Nothing
+        Dim columns As Object = Nothing
+        Try
+            Dim workbook As Object = GetWorkbook(fileName)
+            worksheets = workbook.Worksheets
+            worksheet = worksheets.Item(sheetName)
+            cellRange = worksheet.Range(address)
+            rows = cellRange.Rows
+            columns = cellRange.Columns
+            Dim rowCount As Integer = CInt(rows.Count)
+            Dim columnCount As Integer = CInt(columns.Count)
+            ValidateRangeSize(rowCount, columnCount)
+
+            Dim rawValues As Object = cellRange.Value2
+            Dim values As New JsonArray()
+            If rowCount = 1 AndAlso columnCount = 1 Then
+                values.Add(New JsonArray From {ToJsonCellValue(rawValues)})
+            Else
+                Dim valueArray As Array = DirectCast(rawValues, Array)
+                For rowIndex As Integer = valueArray.GetLowerBound(0) To valueArray.GetUpperBound(0)
+                    Dim rowValues As New JsonArray()
+                    For columnIndex As Integer = valueArray.GetLowerBound(1) To valueArray.GetUpperBound(1)
+                        rowValues.Add(ToJsonCellValue(valueArray.GetValue(rowIndex, columnIndex)))
+                    Next
+                    values.Add(rowValues)
+                Next
+            End If
+
+            Return New JsonObject From {
+                {"Success", True},
+                {"FileName", fileName},
+                {"SheetName", CStr(worksheet.Name)},
+                {"Address", CStr(cellRange.Address)},
+                {"RowCount", rowCount},
+                {"ColumnCount", columnCount},
+                {"Values", values}
+            }
+        Finally
+            ReleaseComObject(columns)
+            ReleaseComObject(rows)
+            ReleaseComObject(cellRange)
+            ReleaseComObject(worksheet)
+            ReleaseComObject(worksheets)
+        End Try
+    End Function
+
+    Public Function SetRangeValues(
+        fileName As String,
+        sheetName As String,
+        address As String,
+        values As JsonArray) As JsonObject
+
+        Dim worksheets As Object = Nothing
+        Dim worksheet As Object = Nothing
+        Dim cellRange As Object = Nothing
+        Dim rows As Object = Nothing
+        Dim columns As Object = Nothing
+        Try
+            Dim workbook As Object = GetWorkbook(fileName)
+            worksheets = workbook.Worksheets
+            worksheet = worksheets.Item(sheetName)
+            cellRange = worksheet.Range(address)
+            rows = cellRange.Rows
+            columns = cellRange.Columns
+            Dim rowCount As Integer = CInt(rows.Count)
+            Dim columnCount As Integer = CInt(columns.Count)
+            ValidateRangeSize(rowCount, columnCount)
+            ValidateValueMatrix(values, rowCount, columnCount)
+
+            If rowCount = 1 AndAlso columnCount = 1 Then
+                Dim firstRow As JsonArray = DirectCast(values(0), JsonArray)
+                cellRange.Value2 = FromJsonCellValue(firstRow(0))
+            Else
+                Dim valueArray As Array = Array.CreateInstance(
+                    GetType(Object),
+                    New Integer() {rowCount, columnCount},
+                    New Integer() {1, 1})
+                For rowIndex As Integer = 0 To rowCount - 1
+                    Dim rowValues As JsonArray = DirectCast(values(rowIndex), JsonArray)
+                    For columnIndex As Integer = 0 To columnCount - 1
+                        valueArray.SetValue(
+                            FromJsonCellValue(rowValues(columnIndex)),
+                            rowIndex + 1,
+                            columnIndex + 1)
+                    Next
+                Next
+                cellRange.Value2 = valueArray
+            End If
+
+            Return New JsonObject From {
+                {"Success", True},
+                {"FileName", fileName},
+                {"SheetName", CStr(worksheet.Name)},
+                {"Address", CStr(cellRange.Address)},
+                {"RowCount", rowCount},
+                {"ColumnCount", columnCount},
+                {"Status", "Updated"},
+                {"Saved", False}
+            }
+        Finally
+            ReleaseComObject(columns)
+            ReleaseComObject(rows)
+            ReleaseComObject(cellRange)
+            ReleaseComObject(worksheet)
+            ReleaseComObject(worksheets)
+        End Try
+    End Function
+
     Public Function SyncToSource(
         filePath As String,
         destinationDirectory As String,
@@ -260,7 +376,7 @@ Public NotInheritable Class ExcelComService
 
         Dim resolvedPath As String = Path.GetFullPath(filePath)
         Dim alreadyOpen As Boolean = FindWorkbookByPath(resolvedPath) IsNot Nothing
-        Dim openResult As JsonObject = OpenWorkbook(resolvedPath, enableMacros:=True)
+        Dim openResult As JsonObject = OpenWorkbook(resolvedPath, enableMacros:=False)
         Dim workbookName As String = openResult("Name").GetValue(Of String)()
 
         Try
@@ -436,7 +552,7 @@ Public NotInheritable Class ExcelComService
 
         Dim resolvedPath As String = Path.GetFullPath(filePath)
         Dim alreadyOpen As Boolean = FindWorkbookByPath(resolvedPath) IsNot Nothing
-        Dim openResult As JsonObject = OpenWorkbook(resolvedPath, enableMacros:=True)
+        Dim openResult As JsonObject = OpenWorkbook(resolvedPath, enableMacros:=False)
         Dim workbookName As String = openResult("Name").GetValue(Of String)()
         Dim importResult As JsonObject = ImportModules(
             workbookName,
@@ -832,20 +948,35 @@ Public NotInheritable Class ExcelComService
     Public Function CompileVbaProject(fileName As String) As JsonObject
         EnsureWorkbookIsOpen(fileName)
         Dim logs As New JsonArray()
+        Dim project As Object = Nothing
+        Dim components As Object = Nothing
         Dim vbe As Object = Nothing
         Dim mainWindow As Object = Nothing
         Dim dialogs As JsonArray
+        Dim stage As String = "InitializeVbaProject"
         Try
+            project = GetVbaProject(fileName)
+            components = project.VBComponents
+            Dim componentCount As Integer = CInt(components.Count)
+            logs.Add($"[ExcelComService] Initialized the VBA project with {componentCount} component(s).")
+
+            stage = "ShowExcel"
             _excelApplication.Visible = True
+            stage = "AccessVbe"
             vbe = _excelApplication.VBE
+            stage = "GetVbeMainWindow"
             mainWindow = vbe.MainWindow
+            stage = "ShowVbe"
             mainWindow.Visible = True
             Thread.Sleep(800)
 
+            stage = "GetVbeWindowHandle"
             Dim windowHandle As New IntPtr(CLng(mainWindow.HWnd))
+            stage = "Compile"
             Dim compiler As New VbeCompiler(logs)
             Dim compileResult As JsonObject = compiler.Compile(windowHandle, GetOwnedProcessIdList())
-            dialogs = DirectCast(compileResult("Dialogs"), JsonArray)
+            stage = "BuildResponse"
+            dialogs = DirectCast(compileResult("Dialogs").DeepClone(), JsonArray)
             Dim compileSucceeded As Boolean = compileResult("Success").GetValue(Of Boolean)()
             Return New JsonObject From {
                 {"Success", True},
@@ -859,6 +990,24 @@ Public NotInheritable Class ExcelComService
                 {"Reason", compileResult("Reason")?.DeepClone()},
                 {"Logs", logs}
             }
+        Catch ex As Exception
+            Dim errorCode As String = $"0x{ex.HResult:X8}"
+            logs.Add($"[ExcelComService] Compile failed at {stage}: {errorCode} {ex.Message}")
+            Return New JsonObject From {
+                {"Success", True},
+                {"Workbook", fileName},
+                {"Status", "Error"},
+                {"Method", "VBE"},
+                {"DialogDetected", False},
+                {"FallbackUsed", False},
+                {"Message", $"Compile failed at {stage}: {ex.Message}"},
+                {"Dialogs", New JsonArray()},
+                {"Reason", "VbeOperationFailed"},
+                {"Stage", stage},
+                {"ErrorCode", errorCode},
+                {"ExceptionType", ex.GetType().FullName},
+                {"Logs", logs}
+            }
         Finally
             If mainWindow IsNot Nothing Then
                 Try
@@ -869,6 +1018,8 @@ Public NotInheritable Class ExcelComService
             End If
             ReleaseComObject(mainWindow)
             ReleaseComObject(vbe)
+            ReleaseComObject(components)
+            ReleaseComObject(project)
         End Try
     End Function
 
@@ -976,6 +1127,89 @@ Public NotInheritable Class ExcelComService
             End If
         Next
         Return Nothing
+    End Function
+
+    Private Function GetWorkbook(fileName As String) As Object
+        For Each entry As WorkbookEntry In _workbooks.Values
+            If String.Equals(CStr(entry.Workbook.Name), fileName, StringComparison.Ordinal) Then
+                Return entry.Workbook
+            End If
+        Next
+        Throw New KeyNotFoundException($"Workbook was not found: {fileName}")
+    End Function
+
+    Private Shared Sub ValidateRangeSize(rowCount As Integer, columnCount As Integer)
+        Dim cellCount As Long = CLng(rowCount) * CLng(columnCount)
+        If rowCount <= 0 OrElse columnCount <= 0 OrElse cellCount > MaximumRangeCellCount Then
+            Throw New ArgumentOutOfRangeException(
+                "Address",
+                $"A range must contain between 1 and {MaximumRangeCellCount} cells.")
+        End If
+    End Sub
+
+    Private Shared Sub ValidateValueMatrix(values As JsonArray, rowCount As Integer, columnCount As Integer)
+        If values Is Nothing OrElse values.Count <> rowCount Then
+            Throw New ArgumentException($"Values must contain exactly {rowCount} row(s).", "Values")
+        End If
+        For rowIndex As Integer = 0 To values.Count - 1
+            Dim rowValues As JsonArray = TryCast(values(rowIndex), JsonArray)
+            If rowValues Is Nothing OrElse rowValues.Count <> columnCount Then
+                Throw New ArgumentException(
+                    $"Values row {rowIndex + 1} must contain exactly {columnCount} value(s).",
+                    "Values")
+            End If
+        Next
+    End Sub
+
+    Private Shared Function ToJsonCellValue(value As Object) As JsonNode
+        If value Is Nothing Then
+            Return Nothing
+        End If
+        If TypeOf value Is ErrorWrapper Then
+            Return New JsonObject From {
+                {"Type", "Error"},
+                {"Code", DirectCast(value, ErrorWrapper).ErrorCode}
+            }
+        End If
+        If TypeOf value Is Boolean Then
+            Return JsonValue.Create(CBool(value))
+        End If
+        If TypeOf value Is String OrElse TypeOf value Is Char Then
+            Return JsonValue.Create(CStr(value))
+        End If
+        If TypeOf value Is DateTime Then
+            Return JsonValue.Create(DirectCast(value, DateTime).ToString("O"))
+        End If
+        If TypeOf value Is Byte OrElse TypeOf value Is SByte OrElse
+            TypeOf value Is Short OrElse TypeOf value Is UShort OrElse
+            TypeOf value Is Integer OrElse TypeOf value Is UInteger OrElse
+            TypeOf value Is Long OrElse TypeOf value Is ULong OrElse
+            TypeOf value Is Single OrElse TypeOf value Is Double OrElse
+            TypeOf value Is Decimal Then
+
+            Return JsonValue.Create(Convert.ToDouble(value, Globalization.CultureInfo.InvariantCulture))
+        End If
+        Return JsonValue.Create(CStr(value))
+    End Function
+
+    Private Shared Function FromJsonCellValue(value As JsonNode) As Object
+        If value Is Nothing Then
+            Return Nothing
+        End If
+        Select Case value.GetValueKind()
+            Case JsonValueKind.String
+                Return value.GetValue(Of String)()
+            Case JsonValueKind.Number
+                Return value.GetValue(Of Double)()
+            Case JsonValueKind.True
+                Return True
+            Case JsonValueKind.False
+                Return False
+            Case JsonValueKind.Null
+                Return Nothing
+            Case Else
+                Throw New ArgumentException("Cell values must be strings, numbers, booleans, or null.", "Values")
+        End Select
     End Function
 
     Private Sub EnsureWorkbookIsOpen(fileName As String)

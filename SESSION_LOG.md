@@ -371,3 +371,138 @@ Build succeeded.
 - VB.NET版は試験的にCP932作業ツリー＋`working-tree-encoding=CP932`を採用した。
 - VB.NET版で安定性を確認するまで、C#版へこの文字コード方式を反映しない。
 - C#版にある`DismissDialog`、`Screenshot`、`ExportSheetToJson`、`GetRibbonXml`、`SetRibbonXml`はVB.NET版では未実装。
+
+## 2026-12-15: ExpOrderVBAでの初回Excel実機テスト
+
+### 目的
+
+- `ExpOrderVBA`を実験対象として、VB.NET版VbaDoctorのExcel COMと`SyncToSource`を実機検証する。
+- このセッションでは「VbaDoctor」をVB.NET版、「C#版」を従来のC#実装として区別した。
+- C#版のMCPツールは検証に使用しない方針を確認した。
+
+### 実施内容と結果
+
+- VB.NET版をMCP over stdioで直接起動し、`ServerStatus`で次を確認した。
+  - `server_name`: `vba-doctor-vb`
+  - `version`: `0.1.0`
+  - `language`: `VB.NET`
+  - framework: `.NET 10.0.16`
+- 対象ブックとして、更新日時が2024年12月5日09:35の次のファイルを使用した。
+  - `C:\Users\1784\Source\Repos\VBA\Excel\ExpOrderVBA\bin\輸出依頼_20241204.xlsm`
+- サンドボックス内からの最初の`SyncToSource`は、WorkerでExcel COMを生成する際に次のエラーとなった。
+  - `Cannot create ActiveX component.`
+- ユーザー承認後、同じVB.NET版VbaDoctorを通常のWindowsユーザー環境で起動して再実行し、`SyncToSource`に成功した。
+- `ExpOrderVBA\src`へ43コンポーネントを出力した。
+  - 標準モジュール: 14ファイル
+  - ドキュメントモジュール: 25ファイル
+  - UserForm: 4ファイル
+  - UserForm付属の`.frx`: 4ファイル
+- `orphaned`は0件だった。
+- `CheckEncoding`で全テキストソースが`cp932`、全ファイルが`cp932_safe=true`、全体が`all_safe=true`であることを確認した。
+- 実機テスト後も、VbaDoctorが所有するExcelプロセスは残留しなかった。
+
+### 判明事項
+
+- `SyncToSource`は実ブックに対して正常動作し、CP932ソースとUserFormバイナリを出力できた。
+- 制限されたサンドボックスではExcel COM生成に失敗するが、通常の対話型Windowsユーザー環境では成功する。
+- `ExpOrderVBA`の既存`.gitattributes`はUTF-8指定であり、`CheckVbaGitAttributes`は`compliant=false`を返した。
+- 今回は依頼範囲外のため、`.gitattributes`は変更していない。
+- VbaDoctor側の改善候補として、Excel COMを利用できない環境を事前診断し、構造化された分かりやすいエラーを返す案がある。今回はコード変更していない。
+
+### Codex MCP設定
+
+- ユーザー共通の`C:\Users\1784\.codex\config.toml`が、C#版VbaDoctorを`mcp_servers.vbadoctor`として登録していたことを確認した。
+- C#版の登録とC#版固有のツール承認設定を削除し、VB.NET版をユーザー共通MCPとして登録した。
+
+```toml
+[mcp_servers.vbadoctor]
+command = 'C:\Users\1784\Source\Repos\VBnet\VbaDoctorVB\src\VbaDoctorVB\bin\Debug\net10.0-windows\VbaDoctorVB.exe'
+cwd = 'C:\Users\1784\Source\Repos\VBnet\VbaDoctorVB'
+```
+
+- `codex mcp list`でVB.NET版のパス、`cwd`、`enabled`を確認した。
+- 設定反映後のMCP再接続は、VS Codeの再起動後に確認する。
+
+### ExpOrderVBA側の変更
+
+- `src`を対象ブックの内容で置き換え、テキストソースをCP932とした。
+- `.vscode/settings.json`のVBAファイル関連付けを、VB.NET用の`vb`から導入済みVBA拡張の`vba`へ変更した。
+- `files.encoding = "shiftjis"`は維持した。
+- 作業開始前から存在した`bin`内の旧ブック5件の削除には触れていない。
+
+### 次回の確認事項
+
+1. VS Code再起動後、接続済み`mcp__vbadoctor`が`ServerStatus`でVB.NET版を返すことを確認する。
+2. MCPツールとしての`SyncToSource`が、手動JSON-RPCを使わずExcel COMを実行できることを確認する。
+3. `ExpOrderVBA`の`.gitattributes`をCP932運用へ変更するか、ユーザーの指示を得て決定する。
+4. 必要に応じて、Excel COM利用不可時の事前診断と構造化エラーをVbaDoctorへ追加する。
+
+## 2026-12-15: ExpOrderVBA反映試験で判明したVBE操作の改善
+
+### 判明した問題
+
+- `ConfirmKnownVbeDialogs=False`でドキュメントモジュールを更新すると、既知のVBEプロジェクトリセット確認が残り、未知ダイアログ扱いにもならずWorkerがタイムアウトした。
+- `CompileVbaProject`はコンパイル結果の`Dialogs` JsonArrayを別のJsonObjectへそのまま追加し、`The node already has a parent.`で応答生成に失敗した。
+- `OpenWorkbook(EnableMacros=False)`はExcelの現在のAutomationSecurityを継承しており、マクロ無効を強制していなかった。
+- VBA直接更新ツールとソース同期ツールの一部で、Worker待機時間を`DoctorTimeout`から指定できなかった。
+
+### 改善
+
+- `CompileVbaProject`の`Dialogs`を`DeepClone`して返すようにした。
+- `OpenWorkbook`は`EnableMacros=False`で`msoAutomationSecurityForceDisable`を明示設定するようにした。
+- `SyncToSource`、`SyncFromSource`、`ApplyVbaSourceToWorkbook`はブックをマクロ強制無効で開くようにした。
+- `SetVbaCode`、`AddVbaModule`、`RemoveVbaModule`に`ConfirmKnownVbeDialogs`と`DoctorTimeout`を追加し、既知のリセット確認を既定で承認するようにした。
+- ソース同期・適用・新規作成ツールにも`DoctorTimeout`を追加した。
+- `ApplyVbaSourceToWorkbook`の`UseAsciiTempPath=True`には`CloseAfterApply=True`が必要であることをツール説明へ明記した。
+
+### 安全な実機確認手順
+
+- 対象ブックは先に`OpenWorkbook(EnableMacros=False)`で開く。
+- 変更対象だけのソースフォルダから`ApplyVbaSourceToWorkbook(CloseAfterApply=False, ConfirmKnownVbeDialogs=True)`で反映する。
+- `CompileVbaProject`成功後に限り`CloseFile(Save=True)`で保存する。
+- 失敗時は`CloseFile(Save=False)`または`RecoverExcel`で未確認の変更を破棄する。
+
+### 検証結果
+
+- 接続中のMCPサーバーが通常のDebug出力をロックしていたため、一時出力先へビルドした。
+- `dotnet build VbaDoctorVB.sln -p:BaseOutputPath=<一時出力先>`: 0 warning / 0 error。
+- JSON-RPCスモークテストで、対象7ツールのスキーマに`DoctorTimeout`と必要な`ConfirmKnownVbeDialogs`が公開されることを確認した。
+- 改修版VbaDoctorVBを別プロセスで起動し、ExpOrderVBAに対して次を確認した。
+  - `OpenWorkbook(EnableMacros=False)`: 成功
+  - `Sheet06`のみの`ApplyVbaSourceToWorkbook`: 成功
+  - `CompileVbaProject`: `Status=Ok`、`Method=UIAutomation`、`DialogDetected=False`
+  - `CloseFile(Save=True)`: 成功
+  - 終了後の所有Excelプロセス数・開いているブック数: 0
+- JSON-RPC試験ハーネスでは標準入出力をUTF-8と明示する必要があることも確認した。
+- 接続中のMCP親プロセスとWorkerを、所有Excelがないことを確認して停止し、実機検証済みの親`VbaDoctorVB.dll`とWorker一式を通常のDebug実行先へ反映した。次回MCP接続から改修版が有効になる。
+
+## 2026-12-15: コンパイル前のVBE初期化と既コンパイル済み判定
+
+- ブックを開いた直後に`Application.VBE`へアクセスすると、VBAプロジェクトが未初期化のため`0x800A03EC`を返す場合があることを確認した。
+- `CompileVbaProject`内で先に`VBProject.VBComponents.Count`を読み取り、VBEを初期化してからコンパイルするようにした。
+- VBE操作の準備に失敗した場合は、汎用エラーではなく`Stage`、`ErrorCode`、`ExceptionType`を含む構造化結果を返すようにした。
+- `CompileVbaProject`は無効なコンパイルメニューを正常な既コンパイル済み状態として扱い、`Status=Ok`、`Reason=AlreadyCompiled`を返すようにした。
+- メニュー状態が取得後に変化する競合も、`ElementNotEnabledException`またはCOM例外後の無効状態を再確認して同様に扱う。
+- 一時出力先へのビルドは0 warning / 0 errorだった。
+- `輸出依頼_20261215.xlsm`をマクロ無効で開き、事前の`ListVbaModules`なしで`CompileVbaProject`が`Status=Ok`、`Method=UIAutomation`、ダイアログなしとなることを確認した。
+- 検証済みWorkerを通常のDebug実行先へ反映し、接続中MCPのWorkerを再起動した後も同じ結果を確認した。ブックは`Save=False`で閉じ、所有Excelプロセスの残留は0だった。
+
+## 2026-12-15: Excelセル範囲の読み書き
+
+- `GetRangeValues`を追加し、開いているブックの指定シート・アドレスを2次元JSON配列として取得できるようにした。
+- `SetRangeValues`を追加し、指定範囲へ2次元JSON配列を書き込めるようにした。書込み時に自動保存は行わない。
+- 誤操作と巨大応答を防ぐため、1回の操作を最大10,000セルに制限した。
+- 書込み値は文字列、数値、真偽値、`null`に限定し、対象範囲と配列の行列数が一致しない場合はエラーにする。
+- 一時出力先へのビルドは0 warning / 0 errorだった。
+- テスト専用ブックの`Sheet1!A1:C2`へ文字列・数値・真偽値・`null`を書き込み、`GetRangeValues`で同じ値を読み戻せることを確認した。
+- `CloseFile(Save=False)`後に再度開くと`A1:C2`がすべて空欄であり、`SetRangeValues`が自動保存しないことを確認した。
+- 試験終了後の所有Excelプロセスと開いているブックは0だった。
+- 接続中の旧Workerと親MCPプロセスを、所有Excelがないことを確認して停止し、検証済みの親・Workerバイナリを通常のDebug実行先へ配備した。新ツール定義の再読込みにはVS Codeの再起動が必要。
+
+## 2026-12-16: ExpOrderVBA改修セッション終了
+
+- 作業ブックは`ExpOrderVBA/bin/輸出依頼_20261215.xlsm`。元の`輸出依頼_20241204.xlsm`は`bin/old`へ退避した。
+- `Sheet06`へCurrency変換・乗算の保存前検証を追加し、入力値が範囲外の場合はDB更新処理へ進む前に対象セルを示して中止するようにした。
+- 実ブックへの反映とVBAコンパイルをVB.NET版VbaDoctorで確認した。DB処理および実運用の保存マクロは実行していない。
+- VbaDoctorへ`GetRangeValues`と`SetRangeValues`を追加し、テスト専用ブックで読取り、書込み、`Save=False`による破棄を確認した。
+- 検証済みバイナリは通常のDebug実行先へ配備済み。MCP親プロセスを停止しているため、次回利用前にVS Codeを再起動して再接続する。

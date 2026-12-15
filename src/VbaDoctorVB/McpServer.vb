@@ -156,22 +156,37 @@ Public NotInheritable Class McpServer
             "ExcelブックのVBAプロジェクト内にあるモジュールを一覧します。",
             {"FileName"}))
         tools.Add(CreateToolDefinition(
+            "GetRangeValues",
+            "開いているExcelブックのセル範囲を2次元配列として読み取ります。最大10000セルです。",
+            {"FileName", "SheetName", "Address"}))
+        tools.Add(CreateToolDefinition(
+            "SetRangeValues",
+            "開いているExcelブックのセル範囲へ2次元配列を書き込みます。自動保存はしません。最大10000セルです。",
+            {"FileName", "SheetName", "Address"},
+            requiredArrayArguments:={"Values"}))
+        tools.Add(CreateToolDefinition(
             "GetVbaCode",
             "Excelブックの指定VBAモジュールからコードを取得します。",
             {"FileName", "ModuleName"}))
         tools.Add(CreateToolDefinition(
             "SetVbaCode",
-            "Excelブックの指定VBAモジュールのコードを上書きします。",
-            {"FileName", "ModuleName", "Code"}))
+            "Excelブックの指定VBAモジュールのコードを上書きします。既知のVBEリセット確認は既定で承認します。",
+            {"FileName", "ModuleName", "Code"},
+            {"ConfirmKnownVbeDialogs"},
+            numberArguments:={"DoctorTimeout"}))
         tools.Add(CreateToolDefinition(
             "AddVbaModule",
             "Excelブックに標準モジュールまたはクラスモジュールを追加します。",
             {"FileName", "ModuleName"},
-            optionalStringArguments:={"ModuleType", "Code"}))
+            {"ConfirmKnownVbeDialogs"},
+            optionalStringArguments:={"ModuleType", "Code"},
+            numberArguments:={"DoctorTimeout"}))
         tools.Add(CreateToolDefinition(
             "RemoveVbaModule",
             "ExcelブックからVBAモジュールを削除します。ドキュメントモジュールは削除できません。",
-            {"FileName", "ModuleName"}))
+            {"FileName", "ModuleName"},
+            {"ConfirmKnownVbeDialogs"},
+            numberArguments:={"DoctorTimeout"}))
         tools.Add(CreateToolDefinition(
             "CheckDialog",
             "VbaDoctorVBが所有するExcelプロセスのダイアログを確認します。"))
@@ -194,24 +209,28 @@ Public NotInheritable Class McpServer
             numberArguments:={"DoctorTimeout"}))
         tools.Add(CreateToolDefinition(
             "SyncToSource",
-            "ExcelブックのVBAモジュールをCP932のソースファイルとしてフォルダへ出力します。",
+            "Excelブックをマクロ無効で開き、VBAモジュールをCP932のソースファイルとしてフォルダへ出力します。",
             {"FilePath", "DestinationDirectory"},
-            {"CloseAfter"}))
+            {"CloseAfter"},
+            numberArguments:={"DoctorTimeout"}))
         tools.Add(CreateToolDefinition(
             "SyncFromSource",
-            "CP932またはUTF-8のVBAソースをExcelブックへインポートします。",
+            "Excelブックをマクロ無効で開き、CP932またはUTF-8のVBAソースをインポートします。既知のVBEリセット確認は既定で承認します。",
             {"FilePath", "SourceDirectory"},
-            {"CloseAfter", "ConfirmKnownVbeDialogs"}))
+            {"CloseAfter", "ConfirmKnownVbeDialogs"},
+            numberArguments:={"DoctorTimeout"}))
         tools.Add(CreateToolDefinition(
             "ApplyVbaSourceToWorkbook",
-            "VBAソースをExcelブックへ安全寄りに適用する推奨入口です。",
+            "VBAソースをマクロ無効でExcelブックへ適用する推奨入口です。UseAsciiTempPath=trueにはCloseAfterApply=trueが必要です。",
             {"FilePath", "SourceDirectory"},
-            {"CloseAfterApply", "UseAsciiTempPath", "ConfirmKnownVbeDialogs"}))
+            {"CloseAfterApply", "UseAsciiTempPath", "ConfirmKnownVbeDialogs"},
+            numberArguments:={"DoctorTimeout"}))
         tools.Add(CreateToolDefinition(
             "CreateWorkbookFromVbaSource",
             "VBAソースフォルダから新しいマクロ有効Excelブックを作成します。既存ファイルは上書きしません。",
             {"FilePath", "SourceDirectory"},
-            {"UseAsciiTempPath", "ConfirmKnownVbeDialogs"}))
+            {"UseAsciiTempPath", "ConfirmKnownVbeDialogs"},
+            numberArguments:={"DoctorTimeout"}))
         tools.Add(CreateToolDefinition(
             "CheckEncoding",
             "VBAソースファイルの文字コードとCP932へ変換可能かを検査します。",
@@ -264,7 +283,8 @@ Public NotInheritable Class McpServer
         Optional booleanArguments As String() = Nothing,
         Optional optionalStringArguments As String() = Nothing,
         Optional numberArguments As String() = Nothing,
-        Optional stringArrayArguments As String() = Nothing) As JsonObject
+        Optional stringArrayArguments As String() = Nothing,
+        Optional requiredArrayArguments As String() = Nothing) As JsonObject
 
         Dim properties As New JsonObject()
         Dim required As New JsonArray()
@@ -301,6 +321,15 @@ Public NotInheritable Class McpServer
                     {"type", "array"},
                     {"items", New JsonObject From {{"type", "string"}}}
                 }
+            Next
+        End If
+        If requiredArrayArguments IsNot Nothing Then
+            For Each argumentName As String In requiredArrayArguments
+                properties(argumentName) = New JsonObject From {
+                    {"type", "array"},
+                    {"items", New JsonObject From {{"type", "array"}}}
+                }
+                required.Add(argumentName)
             Next
         End If
 
@@ -382,6 +411,27 @@ Public NotInheritable Class McpServer
                             {"FileName", GetRequiredStringArgument(arguments, "FileName")}
                         },
                         TimeSpan.FromSeconds(10)).ConfigureAwait(False))
+            Case "GetRangeValues"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "GetRangeValues",
+                        New JsonObject From {
+                            {"FileName", GetRequiredStringArgument(arguments, "FileName")},
+                            {"SheetName", GetRequiredStringArgument(arguments, "SheetName")},
+                            {"Address", GetRequiredStringArgument(arguments, "Address")}
+                        },
+                        TimeSpan.FromSeconds(15)).ConfigureAwait(False))
+            Case "SetRangeValues"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "SetRangeValues",
+                        New JsonObject From {
+                            {"FileName", GetRequiredStringArgument(arguments, "FileName")},
+                            {"SheetName", GetRequiredStringArgument(arguments, "SheetName")},
+                            {"Address", GetRequiredStringArgument(arguments, "Address")},
+                            {"Values", GetRequiredArrayArgument(arguments, "Values").DeepClone()}
+                        },
+                        TimeSpan.FromSeconds(15)).ConfigureAwait(False))
             Case "GetVbaCode"
                 Return WorkerToolText(
                     Await _worker.ExecuteCommandAsync(
@@ -400,7 +450,12 @@ Public NotInheritable Class McpServer
                             {"ModuleName", GetRequiredStringArgument(arguments, "ModuleName")},
                             {"Code", GetRequiredStringArgument(arguments, "Code", allowEmpty:=True)}
                         },
-                        TimeSpan.FromSeconds(15)).ConfigureAwait(False))
+                        TimeSpan.FromSeconds(
+                            GetOptionalDoubleArgument(arguments, "DoctorTimeout", 30.0)),
+                        GetOptionalBooleanArgument(
+                            arguments,
+                            "ConfirmKnownVbeDialogs",
+                            True)).ConfigureAwait(False))
             Case "AddVbaModule"
                 Return WorkerToolText(
                     Await _worker.ExecuteCommandAsync(
@@ -411,7 +466,12 @@ Public NotInheritable Class McpServer
                             {"ModuleType", GetOptionalStringArgument(arguments, "ModuleType", "Standard")},
                             {"Code", GetOptionalStringArgument(arguments, "Code", String.Empty)}
                         },
-                        TimeSpan.FromSeconds(15)).ConfigureAwait(False))
+                        TimeSpan.FromSeconds(
+                            GetOptionalDoubleArgument(arguments, "DoctorTimeout", 30.0)),
+                        GetOptionalBooleanArgument(
+                            arguments,
+                            "ConfirmKnownVbeDialogs",
+                            True)).ConfigureAwait(False))
             Case "RemoveVbaModule"
                 Return WorkerToolText(
                     Await _worker.ExecuteCommandAsync(
@@ -420,7 +480,12 @@ Public NotInheritable Class McpServer
                             {"FileName", GetRequiredStringArgument(arguments, "FileName")},
                             {"ModuleName", GetRequiredStringArgument(arguments, "ModuleName")}
                         },
-                        TimeSpan.FromSeconds(15)).ConfigureAwait(False))
+                        TimeSpan.FromSeconds(
+                            GetOptionalDoubleArgument(arguments, "DoctorTimeout", 30.0)),
+                        GetOptionalBooleanArgument(
+                            arguments,
+                            "ConfirmKnownVbeDialogs",
+                            True)).ConfigureAwait(False))
             Case "CheckDialog"
                 Return WorkerToolText(
                     Await _worker.GetDialogStatusAsync().ConfigureAwait(False))
@@ -473,7 +538,8 @@ Public NotInheritable Class McpServer
                             {"DestinationDirectory", GetRequiredStringArgument(arguments, "DestinationDirectory")},
                             {"CloseAfter", GetOptionalBooleanArgument(arguments, "CloseAfter", True)}
                         },
-                        TimeSpan.FromSeconds(45)).ConfigureAwait(False))
+                        TimeSpan.FromSeconds(
+                            GetOptionalDoubleArgument(arguments, "DoctorTimeout", 45.0))).ConfigureAwait(False))
             Case "SyncFromSource"
                 Return WorkerToolText(
                     Await _worker.ExecuteCommandAsync(
@@ -483,7 +549,8 @@ Public NotInheritable Class McpServer
                             {"SourceDirectory", GetRequiredStringArgument(arguments, "SourceDirectory")},
                             {"CloseAfter", GetOptionalBooleanArgument(arguments, "CloseAfter", True)}
                         },
-                        TimeSpan.FromSeconds(45),
+                        TimeSpan.FromSeconds(
+                            GetOptionalDoubleArgument(arguments, "DoctorTimeout", 45.0)),
                         GetOptionalBooleanArgument(
                             arguments,
                             "ConfirmKnownVbeDialogs",
@@ -498,7 +565,8 @@ Public NotInheritable Class McpServer
                             {"CloseAfterApply", GetOptionalBooleanArgument(arguments, "CloseAfterApply", True)},
                             {"UseAsciiTempPath", GetOptionalBooleanArgument(arguments, "UseAsciiTempPath", False)}
                         },
-                        TimeSpan.FromSeconds(45),
+                        TimeSpan.FromSeconds(
+                            GetOptionalDoubleArgument(arguments, "DoctorTimeout", 45.0)),
                         GetOptionalBooleanArgument(
                             arguments,
                             "ConfirmKnownVbeDialogs",
@@ -512,7 +580,8 @@ Public NotInheritable Class McpServer
                             {"SourceDirectory", GetRequiredStringArgument(arguments, "SourceDirectory")},
                             {"UseAsciiTempPath", GetOptionalBooleanArgument(arguments, "UseAsciiTempPath", True)}
                         },
-                        TimeSpan.FromSeconds(45),
+                        TimeSpan.FromSeconds(
+                            GetOptionalDoubleArgument(arguments, "DoctorTimeout", 45.0)),
                         GetOptionalBooleanArgument(
                             arguments,
                             "ConfirmKnownVbeDialogs",
@@ -610,6 +679,17 @@ Public NotInheritable Class McpServer
         End If
 
         Return value
+    End Function
+
+    Private Shared Function GetRequiredArrayArgument(arguments As JsonObject, argumentName As String) As JsonArray
+        If arguments Is Nothing OrElse arguments(argumentName) Is Nothing Then
+            Throw New ArgumentException($"{argumentName} is required.", argumentName)
+        End If
+        Dim values As JsonArray = TryCast(arguments(argumentName), JsonArray)
+        If values Is Nothing Then
+            Throw New ArgumentException($"{argumentName} must be an array.", argumentName)
+        End If
+        Return values
     End Function
 
     Private Shared Function CreateServerStatus() As JsonObject

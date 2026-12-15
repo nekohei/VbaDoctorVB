@@ -96,11 +96,27 @@ Public NotInheritable Class VbeCompiler
             Return CreateResult(False, "UIAutomation", False, False, String.Empty, New JsonArray(), "Compile menu item not found")
         End If
 
+        If Not compileMenu.Current.IsEnabled Then
+            Log("Compile menu item is disabled; the VBA project is already compiled.")
+            Return CreateAlreadyCompiledResult()
+        End If
+
         Dim invokePatternObject As Object = Nothing
         If Not compileMenu.TryGetCurrentPattern(InvokePattern.Pattern, invokePatternObject) Then
             Return CreateResult(False, "UIAutomation", False, False, String.Empty, New JsonArray(), "Compile menu item cannot be invoked")
         End If
-        DirectCast(invokePatternObject, InvokePattern).Invoke()
+        Try
+            DirectCast(invokePatternObject, InvokePattern).Invoke()
+        Catch ex As ElementNotEnabledException
+            Log("Compile menu item became disabled before invocation; the VBA project is already compiled.")
+            Return CreateAlreadyCompiledResult()
+        Catch ex As COMException
+            If Not compileMenu.Current.IsEnabled Then
+                Log("Compile invocation reported a COM error after the menu became disabled; the VBA project is already compiled.")
+                Return CreateAlreadyCompiledResult()
+            End If
+            Throw
+        End Try
         Log("Compile menu item was invoked with UI Automation.")
         Thread.Sleep(_dialogDetectionMilliseconds)
 
@@ -201,6 +217,17 @@ Public NotInheritable Class VbeCompiler
             {"Dialogs", dialogs},
             {"Reason", reason}
         }
+    End Function
+
+    Private Shared Function CreateAlreadyCompiledResult() As JsonObject
+        Return CreateResult(
+            True,
+            "UIAutomation",
+            False,
+            False,
+            "The VBA project is already compiled; no compilation was required.",
+            New JsonArray(),
+            "AlreadyCompiled")
     End Function
 
     Private Sub Log(message As String)

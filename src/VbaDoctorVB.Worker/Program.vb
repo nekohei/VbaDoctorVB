@@ -83,6 +83,27 @@ Module Program
                                 "VBA modules were listed.",
                                 excelService.ListVbaModules(GetRequiredString(arguments, "FileName")),
                                 excelService)
+                        Case "GetRangeValues"
+                            response = CreateResponse(
+                                id,
+                                True,
+                                "Range values were retrieved.",
+                                excelService.GetRangeValues(
+                                    GetRequiredString(arguments, "FileName"),
+                                    GetRequiredString(arguments, "SheetName"),
+                                    GetRequiredString(arguments, "Address")),
+                                excelService)
+                        Case "SetRangeValues"
+                            response = CreateResponse(
+                                id,
+                                True,
+                                "Range values were updated without saving the workbook.",
+                                excelService.SetRangeValues(
+                                    GetRequiredString(arguments, "FileName"),
+                                    GetRequiredString(arguments, "SheetName"),
+                                    GetRequiredString(arguments, "Address"),
+                                    GetRequiredArray(arguments, "Values")),
+                                excelService)
                         Case "GetVbaCode"
                             response = CreateResponse(
                                 id,
@@ -319,6 +340,17 @@ Module Program
         For Each valueNode As JsonNode In source
             values.Add(valueNode.GetValue(Of String)())
         Next
+        Return values
+    End Function
+
+    Private Function GetRequiredArray(arguments As JsonObject, propertyName As String) As JsonArray
+        If arguments Is Nothing OrElse arguments(propertyName) Is Nothing Then
+            Throw New ArgumentException($"{propertyName} is required.", propertyName)
+        End If
+        Dim values As JsonArray = TryCast(arguments(propertyName), JsonArray)
+        If values Is Nothing Then
+            Throw New ArgumentException($"{propertyName} must be an array.", propertyName)
+        End If
         Return values
     End Function
 

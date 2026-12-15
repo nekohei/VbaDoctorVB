@@ -36,17 +36,19 @@ The server reads one JSON-RPC request per line from standard input and writes re
 - `ExcelProcessStatus`: reports the owned Excel PID and open workbooks.
 - `RecoverExcel`: recovers an owned Excel process without terminating it by default when open-workbook state is unknown or workbooks remain open.
 - `ListVbaModules`: lists VBA components in an open Excel workbook.
+- `GetRangeValues`: reads up to 10,000 cells from an open workbook as a two-dimensional JSON array.
+- `SetRangeValues`: writes a two-dimensional JSON array to up to 10,000 cells without saving the workbook automatically.
 - `GetVbaCode`: reads the code in a VBA component.
-- `SetVbaCode`: replaces the code in a VBA component.
+- `SetVbaCode`: replaces the code in a VBA component; known VBE reset confirmations are approved by default and `DoctorTimeout` is configurable.
 - `AddVbaModule`: adds a standard or class module.
 - `RemoveVbaModule`: removes a non-document VBA component.
 - `CheckDialog`: reports native dialogs owned by VbaDoctorVB's Excel process.
 - `RunMacro`: runs an Excel VBA macro and returns a request ID when execution continues beyond the requested wait.
 - `GetMacroResult`: returns the current result of an asynchronous macro request.
-- `CompileVbaProject`: compiles an Excel VBA project through the VBE, using UI Automation with a SendKeys fallback.
-- `SyncToSource`: exports VBA components as CP932 source files that can be imported into the VBE manually.
-- `SyncFromSource`: converts UTF-8 source files to CP932 temporary files and imports them into a workbook.
-- `ApplyVbaSourceToWorkbook`: applies a source directory to an existing workbook, with optional ASCII temporary-file handling.
+- `CompileVbaProject`: initializes the workbook's VBA project, then compiles it through the VBE using UI Automation with a SendKeys fallback. If the VBE compile command is disabled because the project is already compiled, it returns `Status=Ok` and `Reason=AlreadyCompiled`. VBE preparation failures include `Stage` and `ErrorCode`.
+- `SyncToSource`: opens the workbook with macros force-disabled and exports VBA components as CP932 source files that can be imported into the VBE manually.
+- `SyncFromSource`: opens the workbook with macros force-disabled, converts UTF-8 source files to CP932 temporary files, and imports them into a workbook.
+- `ApplyVbaSourceToWorkbook`: opens the workbook with macros force-disabled and applies a source directory, with optional ASCII temporary-file handling. `UseAsciiTempPath=true` requires `CloseAfterApply=true`.
 - `CreateWorkbookFromVbaSource`: creates a new `.xlsm` from a VBA source directory without overwriting an existing file.
 - `CheckEncoding`: reports source encodings and characters that cannot be represented in CP932.
 - `CheckVbaGitAttributes`: checks the standard VBA `.gitattributes` rules.
@@ -57,7 +59,9 @@ The server reads one JSON-RPC request per line from standard input and writes re
 
 Excel COM automation runs only in the child Worker. It creates a new Excel process and never attaches to an arbitrary existing Excel process. The Worker reports its Excel PID immediately after creation and monitors the parent MCP process. The parent records the PID with the process name and start time so that PID reuse cannot target an unrelated process.
 
-The core Excel tool contract follows the C# reference: `OpenWorkbook.FilePath`, optional `EnableMacros` (default `true`), `CloseFile.FileName`, and optional `Save` (default `true`). A timeout or transport failure terminates the Worker but retains the recorded Excel process for explicit recovery instead of automatically discarding potentially unsaved work. Stopping the Worker normally closes any remaining owned workbooks without saving changes.
+The core Excel tool contract follows the C# reference: `OpenWorkbook.FilePath`, optional `EnableMacros` (default `true`), `CloseFile.FileName`, and optional `Save` (default `true`). `EnableMacros=false` explicitly uses Office's force-disable automation security mode rather than inheriting the current Excel setting. Source synchronization and application workflows always open files with macros force-disabled. A timeout or transport failure terminates the Worker but retains the recorded Excel process for explicit recovery instead of automatically discarding potentially unsaved work. Stopping the Worker normally closes any remaining owned workbooks without saving changes.
+
+VBA mutation tools monitor owned Excel processes for the known VBE project-reset confirmation. `SetVbaCode`, `AddVbaModule`, `RemoveVbaModule`, `SyncFromSource`, `ApplyVbaSourceToWorkbook`, and `CreateWorkbookFromVbaSource` approve that specific confirmation by default; callers can disable it with `ConfirmKnownVbeDialogs=false`. Their Worker wait can be adjusted with `DoctorTimeout`.
 
 The VBA component tools require Excel's normal permission to access the VBA project object model. VbaDoctorVB does not change that Office trust setting.
 
