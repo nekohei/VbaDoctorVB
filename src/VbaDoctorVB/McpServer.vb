@@ -168,12 +168,12 @@ Public NotInheritable Class McpServer
             requiredArrayArguments:={"Values"}))
         tools.Add(CreateToolDefinition(
             "ExportSheetToJson",
-            "ワークシートのUsedRangeをAI読解向けJSONとして読み取ります。FilePath指定時はマクロを無効化して開きます。",
+            "ワークシートのUsedRangeをAI読解向けJSONとして読み取ります。出力はMaxCells、走査はMaxScannedCellsで制限します。FilePath指定時はマクロを無効化して開きます。",
             Array.Empty(Of String)(),
             {"IncludeEmptyCells", "IncludeFormulas", "IncludeText", "IncludeMergeInfo", "CloseAfterRead"},
             optionalStringArguments:={"FilePath", "WorkbookName", "SheetName"},
             numberArguments:={"DoctorTimeout"},
-            integerArguments:={"SheetIndex", "MaxCells"}))
+            integerArguments:={"SheetIndex", "MaxCells", "MaxScannedCells"}))
         tools.Add(CreateToolDefinition(
             "GetVbaCode",
             "Excelブックの指定VBAモジュールからコードを取得します。",
@@ -202,14 +202,14 @@ Public NotInheritable Class McpServer
             "VbaDoctorVBが所有するExcelプロセスのダイアログを確認します。"))
         tools.Add(CreateToolDefinition(
             "RunMacro",
-            "ExcelブックのVBAマクロを実行します。実行継続時はRequestIdを返します。",
+            "ExcelブックのVBAマクロをWorkerのSTAスレッドで同期実行します。TimeoutまたはDoctorTimeout超過時はWorkerを終了し、Excelは復旧用に残します。",
             {"FileName", "MacroName"},
             {"ConfirmKnownVbeDialogs"},
             numberArguments:={"Timeout", "DoctorTimeout"},
             stringArrayArguments:={"Arguments"}))
         tools.Add(CreateToolDefinition(
             "GetMacroResult",
-            "RunMacroが返したRequestIdの実行結果を取得します。",
+            "互換性のため、RunMacroが保存した直近の実行結果をRequestIdで取得します。",
             {"RequestId"}))
         tools.Add(CreateToolDefinition(
             "CompileVbaProject",
@@ -231,7 +231,7 @@ Public NotInheritable Class McpServer
             numberArguments:={"DoctorTimeout"}))
         tools.Add(CreateToolDefinition(
             "ApplyVbaSourceToWorkbook",
-            "VBAソースをマクロ無効でExcelブックへ適用する推奨入口です。UseAsciiTempPath=trueにはCloseAfterApply=trueが必要です。",
+            "VBAソースをマクロ無効で作業コピーへ適用し、安全確認後にExcelブックを置換します。CloseAfterApply=trueが必要です。",
             {"FilePath", "SourceDirectory"},
             {"CloseAfterApply", "UseAsciiTempPath", "ConfirmKnownVbeDialogs"},
             numberArguments:={"DoctorTimeout"}))
@@ -408,7 +408,7 @@ Public NotInheritable Class McpServer
             Case "OpenWorkbook"
                 Dim openArguments As New JsonObject From {
                     {"FilePath", GetRequiredStringArgument(arguments, "FilePath")},
-                    {"EnableMacros", GetOptionalBooleanArgument(arguments, "EnableMacros", True)}
+                    {"EnableMacros", GetOptionalBooleanArgument(arguments, "EnableMacros", False)}
                 }
                 Return WorkerToolText(
                     Await _worker.ExecuteCommandAsync(
@@ -484,6 +484,7 @@ Public NotInheritable Class McpServer
                             {"IncludeText", GetOptionalBooleanArgument(arguments, "IncludeText", True)},
                             {"IncludeMergeInfo", GetOptionalBooleanArgument(arguments, "IncludeMergeInfo", True)},
                             {"MaxCells", GetOptionalIntegerArgument(arguments, "MaxCells", 5000)},
+                            {"MaxScannedCells", GetOptionalIntegerArgument(arguments, "MaxScannedCells", 50000)},
                             {"CloseAfterRead", GetOptionalBooleanArgument(arguments, "CloseAfterRead", True)}
                         },
                         TimeSpan.FromSeconds(
@@ -546,10 +547,15 @@ Public NotInheritable Class McpServer
                 Return WorkerToolText(
                     Await _worker.GetDialogStatusAsync().ConfigureAwait(False))
             Case "RunMacro"
+                Dim macroTimeoutSeconds As Double = Math.Max(
+                    0.1,
+                    GetOptionalDoubleArgument(arguments, "Timeout", 10.0))
+                Dim doctorTimeoutSeconds As Double = Math.Max(
+                    0.1,
+                    GetOptionalDoubleArgument(arguments, "DoctorTimeout", 20.0))
                 Dim macroArguments As New JsonObject From {
                     {"FileName", GetRequiredStringArgument(arguments, "FileName")},
-                    {"MacroName", GetRequiredStringArgument(arguments, "MacroName")},
-                    {"Timeout", GetOptionalDoubleArgument(arguments, "Timeout", 10.0)}
+                    {"MacroName", GetRequiredStringArgument(arguments, "MacroName")}
                 }
                 If arguments IsNot Nothing AndAlso arguments("Arguments") IsNot Nothing Then
                     macroArguments("Arguments") = arguments("Arguments").DeepClone()
@@ -558,8 +564,7 @@ Public NotInheritable Class McpServer
                     Await _worker.ExecuteCommandAsync(
                         "RunMacro",
                         macroArguments,
-                        TimeSpan.FromSeconds(
-                            GetOptionalDoubleArgument(arguments, "DoctorTimeout", 20.0)),
+                        TimeSpan.FromSeconds(Math.Min(macroTimeoutSeconds, doctorTimeoutSeconds)),
                         GetOptionalBooleanArgument(
                             arguments,
                             "ConfirmKnownVbeDialogs",

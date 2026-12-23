@@ -231,9 +231,42 @@ Public NotInheritable Class WorkerProcessClient
 
     Private Async Function StopCoreAsync() As Task(Of JsonObject)
         If Not IsRunning() Then
-            TerminateOwnedOfficeProcesses()
             DisposeProcess()
-            Return CreateLocalStatus("Worker is not running.")
+            Return New JsonObject From {
+                {"Success", True},
+                {"Status", "WorkerNotRunning"},
+                {"Message", "Worker is not running. Recorded Office processes were left running for manual recovery."},
+                {"IsRunning", False},
+                {"WorkerPid", Nothing},
+                {"OfficeProcessIds", GetAliveOwnedOfficeProcessIds()}
+            }
+        End If
+
+        Dim statusResponse As JsonObject = Await SendCommandCoreAsync(
+            "ExcelProcessStatus",
+            Nothing,
+            TimeSpan.FromSeconds(15)).ConfigureAwait(False)
+        Dim openWorkbooks As JsonArray = TryCast(statusResponse("OpenWorkbooks"), JsonArray)
+        If openWorkbooks Is Nothing Then
+            Return New JsonObject From {
+                {"Success", False},
+                {"Status", "Skipped"},
+                {"Reason", "OpenWorkbookStatusUnavailable"},
+                {"Message", "Worker was not stopped because its open-workbook status could not be verified."},
+                {"WorkerPid", _ownedWorkerPid},
+                {"OfficeProcessIds", GetAliveOwnedOfficeProcessIds()}
+            }
+        End If
+        If openWorkbooks IsNot Nothing AndAlso openWorkbooks.Count > 0 Then
+            Return New JsonObject From {
+                {"Success", True},
+                {"Status", "Skipped"},
+                {"Reason", "OpenWorkbooksExist"},
+                {"Message", "Worker was not stopped because it has open workbooks. Close them first, or use RecoverExcel with KillEvenWithOpenWorkbooks=true to discard them explicitly."},
+                {"WorkerPid", _ownedWorkerPid},
+                {"OfficeProcessIds", GetAliveOwnedOfficeProcessIds()},
+                {"OpenWorkbooks", openWorkbooks.DeepClone()}
+            }
         End If
 
         Dim response As JsonObject
@@ -245,9 +278,15 @@ Public NotInheritable Class WorkerProcessClient
             Await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(False)
         Catch ex As Exception
             TerminateOwnedWorker()
-            response = CreateLocalStatus($"Worker was terminated after shutdown failed: {ex.Message}")
+            response = New JsonObject From {
+                {"Success", False},
+                {"Status", "WorkerTerminated"},
+                {"Message", $"Worker was terminated after shutdown failed. Recorded Office processes were left running for manual recovery: {ex.Message}"},
+                {"IsRunning", False},
+                {"WorkerPid", Nothing},
+                {"OfficeProcessIds", GetAliveOwnedOfficeProcessIds()}
+            }
         Finally
-            TerminateOwnedOfficeProcesses()
             DisposeProcess()
         End Try
 
@@ -463,10 +502,6 @@ Public NotInheritable Class WorkerProcessClient
         Next
         Return processIds
     End Function
-
-    Private Sub TerminateOwnedOfficeProcesses()
-        KillOwnedOfficeProcesses()
-    End Sub
 
     Private Function KillOwnedOfficeProcesses() As JsonArray
         Dim killedProcessIds As New JsonArray()

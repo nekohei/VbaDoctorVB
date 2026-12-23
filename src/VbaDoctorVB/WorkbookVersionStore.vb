@@ -43,10 +43,12 @@ Public NotInheritable Class WorkbookVersionStore
         Dim createdAt As DateTimeOffset = DateTimeOffset.Now
         Dim versionFileName As String = CreateVersionFileName(sourcePath, createdAt)
         Dim versionPath As String = Path.Combine(versionsRoot, versionFileName)
-
-        If File.Exists(versionPath) Then
-            Throw New IOException($"A workbook version with the same timestamp already exists: {versionFileName}")
-        End If
+        Dim collisionIndex As Integer = 2
+        While File.Exists(versionPath)
+            versionFileName = CreateVersionFileName(sourcePath, createdAt, collisionIndex)
+            versionPath = Path.Combine(versionsRoot, versionFileName)
+            collisionIndex += 1
+        End While
 
         CopyStableFile(sourcePath, versionPath, sourceHash)
 
@@ -116,24 +118,64 @@ Public NotInheritable Class WorkbookVersionStore
         EnsureFileCanBeReplaced(targetPath)
 
         Dim currentVersionResult As JsonObject = CreateVersion(targetPath, repositoryRoot)
+        Dim currentVersion As JsonObject = TryCast(currentVersionResult("Version"), JsonObject)
+        If currentVersion Is Nothing Then
+            Throw New InvalidDataException("The current workbook backup did not contain version metadata.")
+        End If
+        Dim expectedCurrentHash As String = GetString(currentVersion, "Sha256")
+        If String.IsNullOrEmpty(expectedCurrentHash) Then
+            Throw New InvalidDataException("The current workbook backup did not contain a SHA-256 hash.")
+        End If
         Dim restoreHash As String = ComputeSha256(sourceVersionPath)
         Dim temporaryPath As String = Path.Combine(
             Path.GetDirectoryName(targetPath),
             $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.restore")
+        Dim displacedPath As String = Path.Combine(
+            Path.GetDirectoryName(targetPath),
+            $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.displaced")
+        Dim restoreVerified As Boolean
 
         Try
             CopyStableFile(sourceVersionPath, temporaryPath, restoreHash)
-            File.Replace(temporaryPath, targetPath, Nothing, ignoreMetadataErrors:=True)
+            EnsureFileCanBeReplaced(targetPath)
+            File.Replace(temporaryPath, targetPath, displacedPath, ignoreMetadataErrors:=True)
+
+            Dim displacedHash As String = ComputeSha256(displacedPath)
+            If Not String.Equals(expectedCurrentHash, displacedHash, StringComparison.OrdinalIgnoreCase) Then
+                Try
+                    File.Replace(displacedPath, targetPath, temporaryPath, ignoreMetadataErrors:=True)
+                Catch ex As Exception
+                    Throw New IOException(
+                        $"The workbook changed during restore and automatic restoration failed. " &
+                        $"The displaced workbook is retained at: {displacedPath}",
+                        ex)
+                End Try
+                Throw New IOException(
+                    "The workbook changed immediately before restore. The concurrent version was restored and the selected version was not applied.")
+            End If
+
+            Dim restoredHash As String = ComputeSha256(targetPath)
+            If Not String.Equals(restoreHash, restoredHash, StringComparison.OrdinalIgnoreCase) Then
+                Try
+                    File.Replace(displacedPath, targetPath, temporaryPath, ignoreMetadataErrors:=True)
+                Catch ex As Exception
+                    Throw New IOException(
+                        $"The restored workbook failed SHA-256 verification and automatic restoration failed. " &
+                        $"The previous workbook is retained at: {displacedPath}",
+                        ex)
+                End Try
+                Throw New IOException(
+                    "The restored workbook failed SHA-256 verification. The previous workbook was restored.")
+            End If
+            restoreVerified = True
         Finally
             If File.Exists(temporaryPath) Then
                 File.Delete(temporaryPath)
             End If
+            If restoreVerified AndAlso File.Exists(displacedPath) Then
+                File.Delete(displacedPath)
+            End If
         End Try
-
-        Dim restoredHash As String = ComputeSha256(targetPath)
-        If Not String.Equals(restoreHash, restoredHash, StringComparison.OrdinalIgnoreCase) Then
-            Throw New IOException("The restored workbook failed SHA-256 verification.")
-        End If
 
         Dim restoredAt As DateTimeOffset = DateTimeOffset.Now
         Dim restoreEntry As New JsonObject From {
@@ -155,11 +197,16 @@ Public NotInheritable Class WorkbookVersionStore
         }
     End Function
 
-    Private Shared Function CreateVersionFileName(sourcePath As String, createdAt As DateTimeOffset) As String
+    Private Shared Function CreateVersionFileName(
+        sourcePath As String,
+        createdAt As DateTimeOffset,
+        Optional collisionIndex As Integer = 1) As String
+
         Dim baseName As String = Path.GetFileNameWithoutExtension(sourcePath)
         Dim extension As String = Path.GetExtension(sourcePath)
-        Dim timestamp As String = createdAt.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)
-        Return $"{baseName}_{timestamp}{extension}"
+        Dim timestamp As String = createdAt.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture)
+        Dim collisionSuffix As String = If(collisionIndex > 1, $"-{collisionIndex}", String.Empty)
+        Return $"{baseName}_{timestamp}{collisionSuffix}{extension}"
     End Function
 
     Private Shared Sub CopyStableFile(sourcePath As String, destinationPath As String, expectedHash As String)

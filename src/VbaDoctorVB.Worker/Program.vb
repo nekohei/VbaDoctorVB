@@ -51,7 +51,7 @@ Module Program
                         Case "OpenWorkbook"
                             Dim result As JsonObject = excelService.OpenWorkbook(
                                 GetRequiredString(arguments, "FilePath"),
-                                GetOptionalBoolean(arguments, "EnableMacros", True))
+                                GetOptionalBoolean(arguments, "EnableMacros", False))
                             response = CreateResponse(id, True, "Workbook was opened.", result, excelService)
                         Case "ListOpenFiles"
                             response = CreateResponse(
@@ -119,6 +119,7 @@ Module Program
                                     GetOptionalBoolean(arguments, "IncludeText", True),
                                     GetOptionalBoolean(arguments, "IncludeMergeInfo", True),
                                     GetOptionalInteger(arguments, "MaxCells", 5000),
+                                    GetOptionalInteger(arguments, "MaxScannedCells", 50000),
                                     GetOptionalBoolean(arguments, "CloseAfterRead", True)),
                                 excelService)
                         Case "GetVbaCode"
@@ -209,8 +210,7 @@ Module Program
                                 excelService.RunMacro(
                                     GetRequiredString(arguments, "FileName"),
                                     GetRequiredString(arguments, "MacroName"),
-                                    GetOptionalStringArray(arguments, "Arguments"),
-                                    GetOptionalDouble(arguments, "Timeout", 10.0)),
+                                    GetOptionalStringArray(arguments, "Arguments")),
                                 excelService)
                         Case "GetMacroResult"
                             response = CreateResponse(

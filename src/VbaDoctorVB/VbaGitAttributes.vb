@@ -84,6 +84,7 @@ Public NotInheritable Class VbaGitAttributes
             existed,
             File.ReadAllLines(attributesPath, New UTF8Encoding(False, False)),
             Array.Empty(Of String)())
+        ValidateManagedBlocks(originalLines)
         Dim retained As New List(Of String)()
         Dim removed As New JsonArray()
         Dim inManagedBlock As Boolean = False
@@ -195,6 +196,30 @@ Public NotInheritable Class VbaGitAttributes
     Private Shared Function IsManagedBlockEnd(line As String) As Boolean
         Return line.Trim().Equals(RequiredLines(RequiredLines.Length - 1), StringComparison.OrdinalIgnoreCase)
     End Function
+
+    Private Shared Sub ValidateManagedBlocks(lines As IEnumerable(Of String))
+        Dim inManagedBlock As Boolean
+        For Each line As String In lines
+            If IsManagedBlockBegin(line) Then
+                If inManagedBlock Then
+                    Throw New InvalidDataException(
+                        "The VBA Git attributes managed block contains a nested BEGIN marker.")
+                End If
+                inManagedBlock = True
+            ElseIf IsManagedBlockEnd(line) Then
+                If Not inManagedBlock Then
+                    Throw New InvalidDataException(
+                        "The VBA Git attributes managed block contains an END marker without BEGIN.")
+                End If
+                inManagedBlock = False
+            End If
+        Next
+
+        If inManagedBlock Then
+            Throw New InvalidDataException(
+                "The VBA Git attributes managed block has no END marker. The file was not changed.")
+        End If
+    End Sub
 
     Private Shared Function Normalize(line As String) As String
         Dim commentIndex As Integer = line.IndexOf("#"c)

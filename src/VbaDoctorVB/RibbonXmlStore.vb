@@ -293,6 +293,10 @@ Public NotInheritable Class RibbonXmlStore
         Dim temporaryPath As String = Path.Combine(
             Path.GetDirectoryName(workbookPath),
             $".{Path.GetFileName(workbookPath)}.{Guid.NewGuid():N}.ribbon")
+        Dim displacedPath As String = Path.Combine(
+            Path.GetDirectoryName(workbookPath),
+            $".{Path.GetFileName(workbookPath)}.{Guid.NewGuid():N}.displaced")
+        Dim replacementVerified As Boolean = False
 
         Try
             File.Copy(workbookPath, temporaryPath, overwrite:=False)
@@ -315,10 +319,27 @@ Public NotInheritable Class RibbonXmlStore
             If Not String.Equals(originalHash, currentHash, StringComparison.OrdinalIgnoreCase) Then
                 Throw New IOException("The workbook changed while ribbon XML was being prepared. The original was not replaced.")
             End If
-            File.Replace(temporaryPath, workbookPath, Nothing, ignoreMetadataErrors:=True)
+            File.Replace(temporaryPath, workbookPath, displacedPath, ignoreMetadataErrors:=True)
+            Dim displacedHash As String = ComputeSha256(File.ReadAllBytes(displacedPath))
+            If Not String.Equals(originalHash, displacedHash, StringComparison.OrdinalIgnoreCase) Then
+                Try
+                    File.Replace(displacedPath, workbookPath, temporaryPath, ignoreMetadataErrors:=True)
+                Catch ex As Exception
+                    Throw New IOException(
+                        $"The workbook changed during ribbon commit and automatic restoration failed. " &
+                        $"The displaced workbook is retained at: {displacedPath}",
+                        ex)
+                End Try
+                Throw New IOException(
+                    "The workbook changed immediately before ribbon commit. The concurrent version was restored and the ribbon update was not applied.")
+            End If
+            replacementVerified = True
         Finally
             If File.Exists(temporaryPath) Then
                 File.Delete(temporaryPath)
+            End If
+            If replacementVerified AndAlso File.Exists(displacedPath) Then
+                File.Delete(displacedPath)
             End If
         End Try
     End Sub

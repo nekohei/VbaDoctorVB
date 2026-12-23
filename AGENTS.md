@@ -35,3 +35,12 @@ dotnet build VbaDoctorVB.sln
 ```
 
 Use JSON-RPC lines over stdin for protocol smoke tests. Do not launch Excel or Access in automated tests unless explicitly requested.
+
+## Documentation policy
+
+- Keep `README.md` as the primary Japanese user documentation.
+- Keep the secondary English documentation in `README.en.md`.
+- Record durable implementation history and design decisions in `docs/development-history.md`.
+- Record code-review scope, checks, findings, and unverified areas in dated files under `docs/reviews/`.
+- Keep detailed session notes in local `SESSION_LOG.md`; do not commit that file.
+- Never put secrets, credentials, private connection strings, or unnecessary machine-specific details in committed documentation.

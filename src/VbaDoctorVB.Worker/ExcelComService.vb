@@ -10,12 +10,12 @@ Imports System.Security.Cryptography
 Imports System.Text.Json
 Imports System.Text.Json.Nodes
 Imports System.Threading
-Imports System.Threading.Tasks
 
 Public NotInheritable Class ExcelComService
     Implements IDisposable
 
     Private Const MaximumRangeCellCount As Integer = 10000
+    Private Const MaximumRetainedMacroResults As Integer = 100
 
     Private NotInheritable Class WorkbookEntry
         Public Property WorkbookId As String
@@ -44,6 +44,7 @@ Public NotInheritable Class ExcelComService
 
     Private ReadOnly _workbooks As New Dictionary(Of String, WorkbookEntry)(StringComparer.Ordinal)
     Private ReadOnly _macroResults As New Dictionary(Of String, MacroResultEntry)(StringComparer.Ordinal)
+    Private ReadOnly _macroResultOrder As New Queue(Of String)()
     Private ReadOnly _macroResultsLock As New Object()
     Private ReadOnly _ownedProcessObserver As Action(Of String, Integer)
     Private _excelApplication As Object
@@ -89,7 +90,7 @@ Public NotInheritable Class ExcelComService
             ' place does not guarantee that EnableMacros=False is actually safe.
             _excelApplication.AutomationSecurity = If(enableMacros, 1, 3)
             workbooksCollection = _excelApplication.Workbooks
-            workbook = workbooksCollection.Open(resolvedPath)
+            workbook = workbooksCollection.Open(resolvedPath, UpdateLinks:=0)
 
             Dim workbookId As String = Guid.NewGuid().ToString("N")
             Dim entry As New WorkbookEntry With {
@@ -148,13 +149,10 @@ Public NotInheritable Class ExcelComService
         End If
 
         Dim workbookName As String = CStr(entry.Workbook.Name)
-        Try
-            entry.Workbook.Close(SaveChanges:=save)
-        Finally
-            ReleaseComObject(entry.Workbook)
-            entry.Workbook = Nothing
-            _workbooks.Remove(workbookId)
-        End Try
+        entry.Workbook.Close(SaveChanges:=save)
+        ReleaseComObject(entry.Workbook)
+        entry.Workbook = Nothing
+        _workbooks.Remove(workbookId)
 
         If _workbooks.Count = 0 Then
             ShutdownExcelApplication()
@@ -386,10 +384,16 @@ Public NotInheritable Class ExcelComService
         includeText As Boolean,
         includeMergeInfo As Boolean,
         maxCells As Integer,
+        maxScannedCells As Integer,
         closeAfterRead As Boolean) As JsonObject
 
         If maxCells <= 0 Then
             Throw New ArgumentOutOfRangeException(NameOf(maxCells), "MaxCells must be greater than zero.")
+        End If
+        If maxScannedCells <= 0 Then
+            Throw New ArgumentOutOfRangeException(
+                NameOf(maxScannedCells),
+                "MaxScannedCells must be greater than zero.")
         End If
         If sheetIndex <= 0 Then
             Throw New ArgumentOutOfRangeException(NameOf(sheetIndex), "SheetIndex must be greater than zero.")
@@ -442,14 +446,23 @@ Public NotInheritable Class ExcelComService
             End If
             Dim cells As New JsonArray()
             Dim emittedCells As Integer = 0
+            Dim scannedCells As Integer = 0
             Dim truncated As Boolean = False
+            Dim truncationReason As String = Nothing
 
             For rowOffset As Integer = 1 To rowCount
                 For columnOffset As Integer = 1 To columnCount
                     If emittedCells >= maxCells Then
                         truncated = True
+                        truncationReason = "MaxCells"
                         Exit For
                     End If
+                    If scannedCells >= maxScannedCells Then
+                        truncated = True
+                        truncationReason = "MaxScannedCells"
+                        Exit For
+                    End If
+                    scannedCells += 1
 
                     Dim rawValue As Object = GetRangeArrayValue(
                         rawValues,
@@ -470,6 +483,12 @@ Public NotInheritable Class ExcelComService
                     If includeFormulas AndAlso TypeOf rawFormula Is String AndAlso
                         CStr(rawFormula).StartsWith("=", StringComparison.Ordinal) Then
                         formula = CStr(rawFormula)
+                    End If
+
+                    If Not includeEmptyCells AndAlso
+                        rawValue Is Nothing AndAlso
+                        String.IsNullOrEmpty(formula) Then
+                        Continue For
                     End If
 
                     Dim cell As Object = Nothing
@@ -550,8 +569,11 @@ Public NotInheritable Class ExcelComService
                 {"ColumnCount", columnCount},
                 {"TotalUsedCells", totalUsedCells},
                 {"EmittedCells", emittedCells},
+                {"ScannedCells", scannedCells},
                 {"Truncated", truncated},
+                {"TruncationReason", truncationReason},
                 {"MaxCells", maxCells},
+                {"MaxScannedCells", maxScannedCells},
                 {"IncludeEmptyCells", includeEmptyCells},
                 {"IncludeFormulas", includeFormulas},
                 {"IncludeText", includeText},
@@ -603,7 +625,10 @@ Public NotInheritable Class ExcelComService
                 "CloseAfter=true is required so the working copy can be safely committed.")
         End If
 
-        Return ApplyVbaSourceToWorkbookSafely(filePath, sourceDirectory)
+        Return ApplyVbaSourceToWorkbookSafely(
+            filePath,
+            sourceDirectory,
+            useAsciiTempPath:=False)
     End Function
 
     Public Function ApplyVbaSourceToWorkbook(
@@ -622,12 +647,16 @@ Public NotInheritable Class ExcelComService
                 "CloseAfterApply=true is required so the working copy can be safely committed.")
         End If
 
-        Return ApplyVbaSourceToWorkbookSafely(resolvedPath, sourceDirectory)
+        Return ApplyVbaSourceToWorkbookSafely(
+            resolvedPath,
+            sourceDirectory,
+            useAsciiTempPath)
     End Function
 
     Private Function ApplyVbaSourceToWorkbookSafely(
         filePath As String,
-        sourceDirectory As String) As JsonObject
+        sourceDirectory As String,
+        useAsciiTempPath As Boolean) As JsonObject
 
         Dim resolvedPath As String = Path.GetFullPath(filePath)
         If Not File.Exists(resolvedPath) Then
@@ -657,9 +686,21 @@ Public NotInheritable Class ExcelComService
         If String.IsNullOrEmpty(directoryPath) Then
             directoryPath = Directory.GetCurrentDirectory()
         End If
-        Dim temporaryPath As String = Path.Combine(
+        Dim temporaryFileName As String
+        If useAsciiTempPath Then
+            temporaryFileName =
+                "VbaDoctorApply_" & Guid.NewGuid().ToString("N") & Path.GetExtension(resolvedPath)
+        Else
+            temporaryFileName =
+                Path.GetFileNameWithoutExtension(resolvedPath) &
+                ".VbaDoctorApply_" &
+                Guid.NewGuid().ToString("N") &
+                Path.GetExtension(resolvedPath)
+        End If
+        Dim temporaryPath As String = Path.Combine(directoryPath, temporaryFileName)
+        Dim displacedPath As String = Path.Combine(
             directoryPath,
-            "VbaDoctorApply_" & Guid.NewGuid().ToString("N") & Path.GetExtension(resolvedPath))
+            "." & Path.GetFileName(resolvedPath) & "." & Guid.NewGuid().ToString("N") & ".displaced")
 
         Dim preserveWorkingCopy As Boolean
         Try
@@ -702,7 +743,7 @@ Public NotInheritable Class ExcelComService
             End If
 
             Try
-                File.Replace(temporaryPath, resolvedPath, Nothing, ignoreMetadataErrors:=True)
+                File.Replace(temporaryPath, resolvedPath, displacedPath, ignoreMetadataErrors:=True)
             Catch ex As IOException When IsSharingViolation(ex)
                 preserveWorkingCopy = True
                 Return CreateTargetConflictResult(
@@ -713,12 +754,39 @@ Public NotInheritable Class ExcelComService
                     "The target workbook was opened immediately before commit. The original workbook was not modified.")
             End Try
 
+            Dim displacedHash As String = ComputeFileSha256(displacedPath)
+            If Not String.Equals(displacedHash, initialSnapshot.Sha256, StringComparison.Ordinal) Then
+                Try
+                    File.Replace(displacedPath, resolvedPath, temporaryPath, ignoreMetadataErrors:=True)
+                Catch ex As Exception
+                    preserveWorkingCopy = File.Exists(temporaryPath)
+                    Throw New IOException(
+                        $"The target changed during commit and automatic restoration failed. " &
+                        $"The displaced target is retained at: {displacedPath}",
+                        ex)
+                End Try
+
+                preserveWorkingCopy = True
+                Return CreateTargetConflictResult(
+                    "target_changed_during_operation",
+                    resolvedPath,
+                    temporaryPath,
+                    True,
+                    "The target workbook changed immediately before commit. The concurrent version was restored and the prepared working copy was retained.")
+            End If
+
+            Try
+                File.Delete(displacedPath)
+            Catch
+                ' A verified displaced copy is redundant; cleanup failure must not hide success.
+            End Try
+
             Return New JsonObject From {
                 {"Success", True},
                 {"file_path", resolvedPath},
                 {"working_copy_path", Nothing},
                 {"used_working_copy", True},
-                {"used_ascii_temp_path", True},
+                {"used_ascii_temp_path", useAsciiTempPath},
                 {"result", result},
                 {"status", "ok"}
             }
@@ -731,6 +799,12 @@ Public NotInheritable Class ExcelComService
                 ' Failure to remove a temporary copy must not hide the apply result.
             End Try
         End Try
+    End Function
+
+    Private Shared Function ComputeFileSha256(filePath As String) As String
+        Using stream As New FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read)
+            Return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant()
+        End Using
     End Function
 
     Private Shared Function TryCaptureExclusiveSnapshot(
@@ -907,14 +981,26 @@ Public NotInheritable Class ExcelComService
         Dim alreadyOpen As Boolean = FindWorkbookByPath(resolvedPath) IsNot Nothing
         Dim openResult As JsonObject = OpenWorkbook(resolvedPath, enableMacros:=False)
         Dim workbookName As String = openResult("Name").GetValue(Of String)()
-        Dim importResult As JsonObject = ImportModules(
-            workbookName,
-            sourceDirectory,
-            throwOnImportError:=False)
+        Dim importResult As JsonObject
+        Try
+            importResult = ImportModules(
+                workbookName,
+                sourceDirectory,
+                throwOnImportError:=True)
 
-        If closeAfterApply AndAlso Not alreadyOpen Then
-            CloseFile(workbookName, save:=True)
-        End If
+            If closeAfterApply AndAlso Not alreadyOpen Then
+                CloseFile(workbookName, save:=True)
+            End If
+        Catch
+            If Not alreadyOpen Then
+                Try
+                    CloseFile(workbookName, save:=False)
+                Catch
+                    ' Preserve the import error while making a best-effort cleanup.
+                End Try
+            End If
+            Throw
+        End Try
 
         Return New JsonObject From {
             {"Success", True},
@@ -1038,7 +1124,11 @@ Public NotInheritable Class ExcelComService
         Dim temporaryDirectory As String = Path.Combine(
             Path.GetTempPath(),
             "VbaDoctorVB-" & Guid.NewGuid().ToString("N"))
+        Dim stagingDirectory As String = Path.Combine(
+            Path.GetTempPath(),
+            "VbaDoctorVB-Stage-" & Guid.NewGuid().ToString("N"))
         Directory.CreateDirectory(temporaryDirectory)
+        Directory.CreateDirectory(stagingDirectory)
 
         Try
             project = GetVbaProject(fileName)
@@ -1062,7 +1152,7 @@ Public NotInheritable Class ExcelComService
                         exportedText = ExtractCodeFromDocumentModule(exportedText)
                     End If
                     VbaSourceEncoding.WriteGitSource(
-                        Path.Combine(resolvedDirectory, finalName),
+                        Path.Combine(stagingDirectory, finalName),
                         exportedText)
                     exportedNames.Add(finalName)
 
@@ -1072,7 +1162,7 @@ Public NotInheritable Class ExcelComService
                             Dim frxName As String = componentName & ".frx"
                             File.Copy(
                                 temporaryFrx,
-                                Path.Combine(resolvedDirectory, frxName),
+                                Path.Combine(stagingDirectory, frxName),
                                 overwrite:=True)
                             exportedNames.Add(frxName)
                         End If
@@ -1087,11 +1177,15 @@ Public NotInheritable Class ExcelComService
                     ReleaseComObject(component)
                 End Try
             Next
+            CommitStagedFiles(stagingDirectory, resolvedDirectory, exportedNames)
         Finally
             ReleaseComObject(components)
             ReleaseComObject(project)
             If Directory.Exists(temporaryDirectory) Then
                 Directory.Delete(temporaryDirectory, recursive:=True)
+            End If
+            If Directory.Exists(stagingDirectory) Then
+                Directory.Delete(stagingDirectory, recursive:=True)
             End If
         End Try
 
@@ -1112,6 +1206,65 @@ Public NotInheritable Class ExcelComService
             {"status", "ok"}
         }
     End Function
+
+    Private Shared Sub CommitStagedFiles(
+        stagingDirectory As String,
+        destinationDirectory As String,
+        fileNames As IEnumerable(Of String))
+
+        Dim backupDirectory As String = Path.Combine(
+            Path.GetTempPath(),
+            "VbaDoctorVB-Backup-" & Guid.NewGuid().ToString("N"))
+        Dim committedNames As New List(Of String)()
+        Dim retainBackup As Boolean
+        Directory.CreateDirectory(backupDirectory)
+
+        Try
+            Dim orderedNames As New List(Of String)(fileNames)
+            orderedNames.Sort(StringComparer.OrdinalIgnoreCase)
+            For Each fileName As String In orderedNames
+                Dim stagedPath As String = Path.Combine(stagingDirectory, fileName)
+                Dim destinationPath As String = Path.Combine(destinationDirectory, fileName)
+                Dim backupPath As String = Path.Combine(backupDirectory, fileName)
+                If File.Exists(destinationPath) Then
+                    File.Copy(destinationPath, backupPath, overwrite:=False)
+                End If
+
+                committedNames.Add(fileName)
+                File.Copy(stagedPath, destinationPath, overwrite:=True)
+            Next
+        Catch ex As Exception
+            For index As Integer = committedNames.Count - 1 To 0 Step -1
+                Dim fileName As String = committedNames(index)
+                Dim destinationPath As String = Path.Combine(destinationDirectory, fileName)
+                Dim backupPath As String = Path.Combine(backupDirectory, fileName)
+                Try
+                    If File.Exists(backupPath) Then
+                        File.Copy(backupPath, destinationPath, overwrite:=True)
+                    ElseIf File.Exists(destinationPath) Then
+                        File.Delete(destinationPath)
+                    End If
+                Catch
+                    retainBackup = True
+                    ' Preserve the original commit failure. Backup files remain for manual recovery.
+                End Try
+            Next
+            If retainBackup Then
+                Throw New IOException(
+                    $"VBA source commit failed and rollback was incomplete. Backups are retained at: {backupDirectory}",
+                    ex)
+            End If
+            Throw
+        Finally
+            Try
+                If Not retainBackup AndAlso Directory.Exists(backupDirectory) Then
+                    Directory.Delete(backupDirectory, recursive:=True)
+                End If
+            Catch
+                ' Cleanup failure must not hide a successful commit or its original error.
+            End Try
+        End Try
+    End Sub
 
     Public Function GetVbaCode(fileName As String, moduleName As String) As JsonObject
         Dim component As Object = Nothing
@@ -1230,8 +1383,7 @@ Public NotInheritable Class ExcelComService
     Public Function RunMacro(
         fileName As String,
         macroName As String,
-        arguments As IReadOnlyList(Of String),
-        timeoutSeconds As Double) As JsonObject
+        arguments As IReadOnlyList(Of String)) As JsonObject
 
         EnsureWorkbookIsOpen(fileName)
         Dim requestId As String = Guid.NewGuid().ToString("N").Substring(0, 12)
@@ -1240,52 +1392,40 @@ Public NotInheritable Class ExcelComService
         }
         SyncLock _macroResultsLock
             _macroResults(requestId) = resultEntry
+            _macroResultOrder.Enqueue(requestId)
+            While _macroResultOrder.Count > MaximumRetainedMacroResults
+                _macroResults.Remove(_macroResultOrder.Dequeue())
+            End While
         End SyncLock
 
-        Dim finished As New ManualResetEventSlim(False)
         Dim qualifiedMacroName As String = $"'{fileName}'!{macroName}"
-        Task.Run(
-            Sub()
-                Try
-                    Dim invocationArguments As New List(Of Object) From {
-                        qualifiedMacroName
-                    }
-                    If arguments IsNot Nothing Then
-                        For Each argument As String In arguments
-                            invocationArguments.Add(argument)
-                        Next
-                    End If
+        Try
+            Dim invocationArguments As New List(Of Object) From {
+                qualifiedMacroName
+            }
+            If arguments IsNot Nothing Then
+                For Each argument As String In arguments
+                    invocationArguments.Add(argument)
+                Next
+            End If
 
-                    Dim returnValue As Object = _excelApplication.GetType().InvokeMember(
-                        "Run",
-                        BindingFlags.InvokeMethod,
-                        Nothing,
-                        _excelApplication,
-                        invocationArguments.ToArray())
-                    SyncLock _macroResultsLock
-                        resultEntry.Status = "Completed"
-                        resultEntry.Result = If(returnValue Is Nothing, "(completed without a return value)", CStr(returnValue))
-                    End SyncLock
-                Catch ex As Exception
-                    SyncLock _macroResultsLock
-                        resultEntry.Status = "Error"
-                        resultEntry.Error = If(ex.InnerException?.Message, ex.Message)
-                    End SyncLock
-                Finally
-                    finished.Set()
-                End Try
-            End Sub)
+            Dim returnValue As Object = _excelApplication.GetType().InvokeMember(
+                "Run",
+                BindingFlags.InvokeMethod,
+                Nothing,
+                _excelApplication,
+                invocationArguments.ToArray())
+            resultEntry.Status = "Completed"
+            resultEntry.Result = If(
+                returnValue Is Nothing,
+                "(completed without a return value)",
+                CStr(returnValue))
+        Catch ex As Exception
+            resultEntry.Status = "Error"
+            resultEntry.Error = If(ex.InnerException?.Message, ex.Message)
+        End Try
 
-        If finished.Wait(TimeSpan.FromSeconds(Math.Max(0.1, timeoutSeconds))) Then
-            Return CreateMacroResult(resultEntry)
-        End If
-
-        Return New JsonObject From {
-            {"Success", True},
-            {"Status", "Running"},
-            {"RequestId", requestId},
-            {"Message", "The macro is still running. Use GetMacroResult or CheckDialog."}
-        }
+        Return CreateMacroResult(resultEntry)
     End Function
 
     Public Function GetMacroResult(requestId As String) As JsonObject
@@ -1332,7 +1472,7 @@ Public NotInheritable Class ExcelComService
             dialogs = DirectCast(compileResult("Dialogs").DeepClone(), JsonArray)
             Dim compileSucceeded As Boolean = compileResult("Success").GetValue(Of Boolean)()
             Return New JsonObject From {
-                {"Success", True},
+                {"Success", compileSucceeded},
                 {"Workbook", fileName},
                 {"Status", If(compileSucceeded, "Ok", "Error")},
                 {"Method", compileResult("Method").DeepClone()},
@@ -1347,7 +1487,7 @@ Public NotInheritable Class ExcelComService
             Dim errorCode As String = $"0x{ex.HResult:X8}"
             logs.Add($"[ExcelComService] Compile failed at {stage}: {errorCode} {ex.Message}")
             Return New JsonObject From {
-                {"Success", True},
+                {"Success", False},
                 {"Workbook", fileName},
                 {"Status", "Error"},
                 {"Method", "VBE"},

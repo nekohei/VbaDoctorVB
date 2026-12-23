@@ -19,8 +19,13 @@
   </ItemGroup>
 
   <Target Name="CopyWorkerOutput" AfterTargets="Build">
+    <PropertyGroup>
+      <WorkerBaseOutputPath Condition="$([System.IO.Path]::IsPathRooted('$(BaseOutputPath)'))">$(BaseOutputPath)</WorkerBaseOutputPath>
+      <WorkerBaseOutputPath Condition="!$([System.IO.Path]::IsPathRooted('$(BaseOutputPath)'))">$(MSBuildProjectDirectory)\..\VbaDoctorVB.Worker\$(BaseOutputPath)</WorkerBaseOutputPath>
+      <WorkerTargetOutputPath>$(WorkerBaseOutputPath)$(Configuration)\$(TargetFramework)\</WorkerTargetOutputPath>
+    </PropertyGroup>
     <ItemGroup>
-      <WorkerOutput Include="..\VbaDoctorVB.Worker\bin\$(Configuration)\net10.0-windows\VbaDoctorVB.Worker.*" />
+      <WorkerOutput Include="$(WorkerTargetOutputPath)VbaDoctorVB.Worker.*" />
     </ItemGroup>
     <Copy SourceFiles="@(WorkerOutput)"
           DestinationFolder="$(OutDir)worker"
