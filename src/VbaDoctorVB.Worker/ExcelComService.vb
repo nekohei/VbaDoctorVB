@@ -6,6 +6,7 @@ Imports System.Diagnostics
 Imports System.IO
 Imports System.Reflection
 Imports System.Runtime.InteropServices
+Imports System.Security.Cryptography
 Imports System.Text.Json
 Imports System.Text.Json.Nodes
 Imports System.Threading
@@ -27,6 +28,12 @@ Public NotInheritable Class ExcelComService
         Public Property Status As String = "Running"
         Public Property Result As String
         Public Property [Error] As String
+    End Class
+
+    Private NotInheritable Class FileSnapshot
+        Public Property Length As Long
+        Public Property LastWriteTimeUtc As DateTime
+        Public Property Sha256 As String
     End Class
 
     <DllImport("user32.dll", SetLastError:=True)>
@@ -369,6 +376,204 @@ Public NotInheritable Class ExcelComService
         End Try
     End Function
 
+    Public Function ExportSheetToJson(
+        filePath As String,
+        workbookName As String,
+        sheetName As String,
+        sheetIndex As Integer,
+        includeEmptyCells As Boolean,
+        includeFormulas As Boolean,
+        includeText As Boolean,
+        includeMergeInfo As Boolean,
+        maxCells As Integer,
+        closeAfterRead As Boolean) As JsonObject
+
+        If maxCells <= 0 Then
+            Throw New ArgumentOutOfRangeException(NameOf(maxCells), "MaxCells must be greater than zero.")
+        End If
+        If sheetIndex <= 0 Then
+            Throw New ArgumentOutOfRangeException(NameOf(sheetIndex), "SheetIndex must be greater than zero.")
+        End If
+
+        Dim openedHere As Boolean = False
+        Dim openResult As JsonObject = Nothing
+        If Not String.IsNullOrWhiteSpace(filePath) Then
+            Dim resolvedPath As String = Path.GetFullPath(filePath)
+            Dim existingEntry As WorkbookEntry = FindWorkbookByPath(resolvedPath)
+            If existingEntry Is Nothing Then
+                openResult = OpenWorkbook(resolvedPath, enableMacros:=False)
+                workbookName = openResult("Name").GetValue(Of String)()
+                openedHere = True
+            Else
+                workbookName = CStr(existingEntry.Workbook.Name)
+            End If
+        End If
+
+        If String.IsNullOrWhiteSpace(workbookName) Then
+            Throw New ArgumentException("FilePath or WorkbookName is required.")
+        End If
+
+        Dim worksheets As Object = Nothing
+        Dim worksheet As Object = Nothing
+        Dim usedRange As Object = Nothing
+        Dim usedCells As Object = Nothing
+        Dim rows As Object = Nothing
+        Dim columns As Object = Nothing
+        Try
+            Dim workbook As Object = GetWorkbook(workbookName)
+            worksheets = workbook.Worksheets
+            worksheet = If(
+                String.IsNullOrWhiteSpace(sheetName),
+                worksheets.Item(sheetIndex),
+                worksheets.Item(sheetName))
+            usedRange = worksheet.UsedRange
+            rows = usedRange.Rows
+            columns = usedRange.Columns
+
+            Dim rowCount As Integer = CInt(rows.Count)
+            Dim columnCount As Integer = CInt(columns.Count)
+            Dim firstRow As Integer = CInt(usedRange.Row)
+            Dim firstColumn As Integer = CInt(usedRange.Column)
+            Dim totalUsedCells As Long = CLng(rowCount) * CLng(columnCount)
+            Dim rawValues As Object = usedRange.Value2
+            Dim rawFormulas As Object = If(includeFormulas, usedRange.Formula, Nothing)
+            If includeText OrElse includeMergeInfo Then
+                usedCells = usedRange.Cells
+            End If
+            Dim cells As New JsonArray()
+            Dim emittedCells As Integer = 0
+            Dim truncated As Boolean = False
+
+            For rowOffset As Integer = 1 To rowCount
+                For columnOffset As Integer = 1 To columnCount
+                    If emittedCells >= maxCells Then
+                        truncated = True
+                        Exit For
+                    End If
+
+                    Dim rawValue As Object = GetRangeArrayValue(
+                        rawValues,
+                        rowCount,
+                        columnCount,
+                        rowOffset,
+                        columnOffset)
+                    Dim rawFormula As Object = If(
+                        includeFormulas,
+                        GetRangeArrayValue(
+                            rawFormulas,
+                            rowCount,
+                            columnCount,
+                            rowOffset,
+                            columnOffset),
+                        Nothing)
+                    Dim formula As String = Nothing
+                    If includeFormulas AndAlso TypeOf rawFormula Is String AndAlso
+                        CStr(rawFormula).StartsWith("=", StringComparison.Ordinal) Then
+                        formula = CStr(rawFormula)
+                    End If
+
+                    Dim cell As Object = Nothing
+                    Dim mergeArea As Object = Nothing
+                    Try
+                        Dim text As String = Nothing
+                        Dim isMerged As Boolean = False
+                        If includeText OrElse includeMergeInfo Then
+                            cell = usedCells.Item(rowOffset, columnOffset)
+                        End If
+                        If includeText Then
+                            text = Convert.ToString(cell.Text, Globalization.CultureInfo.CurrentCulture)
+                        End If
+
+                        Dim isEmpty As Boolean = rawValue Is Nothing AndAlso
+                            String.IsNullOrEmpty(formula) AndAlso
+                            String.IsNullOrEmpty(text)
+                        If Not includeEmptyCells AndAlso isEmpty Then
+                            Continue For
+                        End If
+
+                        Dim item As New JsonObject From {
+                            {"Address", ToRelativeCellAddress(firstRow + rowOffset - 1, firstColumn + columnOffset - 1)},
+                            {"Row", firstRow + rowOffset - 1},
+                            {"Column", firstColumn + columnOffset - 1},
+                            {"Value", ToJsonCellValue(rawValue)}
+                        }
+                        If includeText Then
+                            item("Text") = text
+                            If Not String.IsNullOrEmpty(text) AndAlso text.StartsWith("#", StringComparison.Ordinal) Then
+                                item("IsError") = True
+                                item("ErrorText") = text
+                            End If
+                        End If
+                        If formula IsNot Nothing Then
+                            item("Formula") = formula
+                        End If
+                        If includeMergeInfo Then
+                            isMerged = CBool(cell.MergeCells)
+                            If isMerged Then
+                                mergeArea = cell.MergeArea
+                                Dim mergeRows As Object = Nothing
+                                Dim mergeColumns As Object = Nothing
+                                Try
+                                    mergeRows = mergeArea.Rows
+                                    mergeColumns = mergeArea.Columns
+                                    item("MergeArea") = CStr(mergeArea.Address(False, False))
+                                    item("MergeRows") = CInt(mergeRows.Count)
+                                    item("MergeColumns") = CInt(mergeColumns.Count)
+                                Finally
+                                    ReleaseComObject(mergeColumns)
+                                    ReleaseComObject(mergeRows)
+                                End Try
+                            End If
+                        End If
+
+                        cells.Add(item)
+                        emittedCells += 1
+                    Finally
+                        ReleaseComObject(mergeArea)
+                        ReleaseComObject(cell)
+                    End Try
+                Next
+                If truncated Then
+                    Exit For
+                End If
+            Next
+
+            Return New JsonObject From {
+                {"Success", True},
+                {"Status", "Exported"},
+                {"Workbook", CStr(workbook.Name)},
+                {"Path", CStr(workbook.FullName)},
+                {"Sheet", CStr(worksheet.Name)},
+                {"SheetIndex", CInt(worksheet.Index)},
+                {"UsedRange", CStr(usedRange.Address(False, False))},
+                {"RowCount", rowCount},
+                {"ColumnCount", columnCount},
+                {"TotalUsedCells", totalUsedCells},
+                {"EmittedCells", emittedCells},
+                {"Truncated", truncated},
+                {"MaxCells", maxCells},
+                {"IncludeEmptyCells", includeEmptyCells},
+                {"IncludeFormulas", includeFormulas},
+                {"IncludeText", includeText},
+                {"IncludeMergeInfo", includeMergeInfo},
+                {"CloseAfterRead", closeAfterRead},
+                {"OpenedHere", openedHere},
+                {"OpenResult", If(openResult Is Nothing, Nothing, openResult.DeepClone())},
+                {"Cells", cells}
+            }
+        Finally
+            ReleaseComObject(columns)
+            ReleaseComObject(rows)
+            ReleaseComObject(usedCells)
+            ReleaseComObject(usedRange)
+            ReleaseComObject(worksheet)
+            ReleaseComObject(worksheets)
+            If openedHere AndAlso closeAfterRead Then
+                CloseFile(workbookName, save:=False)
+            End If
+        End Try
+    End Function
+
     Public Function SyncToSource(
         filePath As String,
         destinationDirectory As String,
@@ -393,7 +598,12 @@ Public NotInheritable Class ExcelComService
         sourceDirectory As String,
         closeAfter As Boolean) As JsonObject
 
-        Return ApplyVbaSourceToWorkbookCore(filePath, sourceDirectory, closeAfter)
+        If Not closeAfter Then
+            Throw New InvalidOperationException(
+                "CloseAfter=true is required so the working copy can be safely committed.")
+        End If
+
+        Return ApplyVbaSourceToWorkbookSafely(filePath, sourceDirectory)
     End Function
 
     Public Function ApplyVbaSourceToWorkbook(
@@ -407,15 +617,40 @@ Public NotInheritable Class ExcelComService
             Throw New FileNotFoundException($"Workbook was not found: {resolvedPath}", resolvedPath)
         End If
 
-        If Not useAsciiTempPath Then
-            Return ApplyVbaSourceToWorkbookCore(
-                resolvedPath,
-                sourceDirectory,
-                closeAfterApply)
-        End If
         If Not closeAfterApply Then
             Throw New InvalidOperationException(
-                "UseAsciiTempPath requires CloseAfterApply=true.")
+                "CloseAfterApply=true is required so the working copy can be safely committed.")
+        End If
+
+        Return ApplyVbaSourceToWorkbookSafely(resolvedPath, sourceDirectory)
+    End Function
+
+    Private Function ApplyVbaSourceToWorkbookSafely(
+        filePath As String,
+        sourceDirectory As String) As JsonObject
+
+        Dim resolvedPath As String = Path.GetFullPath(filePath)
+        If Not File.Exists(resolvedPath) Then
+            Throw New FileNotFoundException($"Workbook was not found: {resolvedPath}", resolvedPath)
+        End If
+
+        If FindWorkbookByPath(resolvedPath) IsNot Nothing Then
+            Return CreateTargetConflictResult(
+                "target_already_open",
+                resolvedPath,
+                Nothing,
+                False,
+                "The target workbook is already open in VbaDoctorVB. Close it before applying changes.")
+        End If
+
+        Dim initialSnapshot As FileSnapshot = Nothing
+        Dim availabilityResult As JsonObject = TryCaptureExclusiveSnapshot(
+            resolvedPath,
+            "target_already_open",
+            "The target workbook is open or locked. Close it before applying changes.",
+            initialSnapshot)
+        If availabilityResult IsNot Nothing Then
+            Return availabilityResult
         End If
 
         Dim directoryPath As String = Path.GetDirectoryName(resolvedPath)
@@ -425,31 +660,149 @@ Public NotInheritable Class ExcelComService
         Dim temporaryPath As String = Path.Combine(
             directoryPath,
             "VbaDoctorApply_" & Guid.NewGuid().ToString("N") & Path.GetExtension(resolvedPath))
-        File.Copy(resolvedPath, temporaryPath, overwrite:=False)
 
+        Dim preserveWorkingCopy As Boolean
         Try
+            Try
+                File.Copy(resolvedPath, temporaryPath, overwrite:=False)
+            Catch ex As IOException When IsSharingViolation(ex)
+                Return CreateTargetConflictResult(
+                    "target_opened_during_operation",
+                    resolvedPath,
+                    Nothing,
+                    False,
+                    "The target workbook was opened after the initial availability check.")
+            End Try
+
             Dim result As JsonObject = ApplyVbaSourceToWorkbookCore(
                 temporaryPath,
                 sourceDirectory,
                 closeAfterApply:=True)
-            File.Copy(temporaryPath, resolvedPath, overwrite:=True)
+
+            Dim finalSnapshot As FileSnapshot = Nothing
+            availabilityResult = TryCaptureExclusiveSnapshot(
+                resolvedPath,
+                "target_opened_during_operation",
+                "The target workbook was opened while changes were being prepared. The original workbook was not modified.",
+                finalSnapshot,
+                temporaryPath)
+            If availabilityResult IsNot Nothing Then
+                preserveWorkingCopy = True
+                Return availabilityResult
+            End If
+
+            If Not SnapshotsMatch(initialSnapshot, finalSnapshot) Then
+                preserveWorkingCopy = True
+                Return CreateTargetConflictResult(
+                    "target_changed_during_operation",
+                    resolvedPath,
+                    temporaryPath,
+                    True,
+                    "The target workbook changed while changes were being prepared. The original workbook was not modified.")
+            End If
+
+            Try
+                File.Replace(temporaryPath, resolvedPath, Nothing, ignoreMetadataErrors:=True)
+            Catch ex As IOException When IsSharingViolation(ex)
+                preserveWorkingCopy = True
+                Return CreateTargetConflictResult(
+                    "target_opened_during_operation",
+                    resolvedPath,
+                    temporaryPath,
+                    False,
+                    "The target workbook was opened immediately before commit. The original workbook was not modified.")
+            End Try
+
             Return New JsonObject From {
                 {"Success", True},
                 {"file_path", resolvedPath},
-                {"temp_path", temporaryPath},
+                {"working_copy_path", Nothing},
+                {"used_working_copy", True},
                 {"used_ascii_temp_path", True},
                 {"result", result},
                 {"status", "ok"}
             }
         Finally
             Try
-                If File.Exists(temporaryPath) Then
+                If Not preserveWorkingCopy AndAlso File.Exists(temporaryPath) Then
                     File.Delete(temporaryPath)
                 End If
             Catch
                 ' Failure to remove a temporary copy must not hide the apply result.
             End Try
         End Try
+    End Function
+
+    Private Shared Function TryCaptureExclusiveSnapshot(
+        filePath As String,
+        conflictStatus As String,
+        conflictMessage As String,
+        ByRef snapshot As FileSnapshot,
+        Optional workingCopyPath As String = Nothing) As JsonObject
+
+        Try
+            Using stream As New FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.None)
+
+                snapshot = New FileSnapshot With {
+                    .Length = stream.Length,
+                    .LastWriteTimeUtc = File.GetLastWriteTimeUtc(filePath),
+                    .Sha256 = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant()
+                }
+            End Using
+            Return Nothing
+        Catch ex As IOException When IsSharingViolation(ex)
+            Return CreateTargetConflictResult(
+                conflictStatus,
+                filePath,
+                workingCopyPath,
+                False,
+                conflictMessage)
+        Catch ex As UnauthorizedAccessException
+            Return CreateTargetConflictResult(
+                "target_not_writable",
+                filePath,
+                workingCopyPath,
+                False,
+                $"The target workbook is not writable: {ex.Message}")
+        End Try
+    End Function
+
+    Private Shared Function SnapshotsMatch(
+        expected As FileSnapshot,
+        actual As FileSnapshot) As Boolean
+
+        Return expected IsNot Nothing AndAlso
+            actual IsNot Nothing AndAlso
+            expected.Length = actual.Length AndAlso
+            expected.LastWriteTimeUtc = actual.LastWriteTimeUtc AndAlso
+            String.Equals(expected.Sha256, actual.Sha256, StringComparison.Ordinal)
+    End Function
+
+    Private Shared Function IsSharingViolation(exception As IOException) As Boolean
+        Dim nativeError As Integer = exception.HResult And &HFFFF
+        Return nativeError = 32 OrElse nativeError = 33
+    End Function
+
+    Private Shared Function CreateTargetConflictResult(
+        status As String,
+        targetPath As String,
+        workingCopyPath As String,
+        targetChanged As Boolean,
+        message As String) As JsonObject
+
+        Return New JsonObject From {
+            {"Success", False},
+            {"status", status},
+            {"target_path", targetPath},
+            {"working_copy_path", workingCopyPath},
+            {"target_modified", False},
+            {"target_changed", targetChanged},
+            {"message", message}
+        }
     End Function
 
     Public Function CreateWorkbookFromVbaSource(
@@ -1190,6 +1543,30 @@ Public NotInheritable Class ExcelComService
             Return JsonValue.Create(Convert.ToDouble(value, Globalization.CultureInfo.InvariantCulture))
         End If
         Return JsonValue.Create(CStr(value))
+    End Function
+
+    Private Shared Function GetRangeArrayValue(
+        values As Object,
+        rowCount As Integer,
+        columnCount As Integer,
+        rowOffset As Integer,
+        columnOffset As Integer) As Object
+
+        If rowCount = 1 AndAlso columnCount = 1 Then
+            Return values
+        End If
+        Return DirectCast(values, Array).GetValue(rowOffset, columnOffset)
+    End Function
+
+    Private Shared Function ToRelativeCellAddress(rowNumber As Integer, columnNumber As Integer) As String
+        Dim columnName As String = String.Empty
+        Dim remaining As Integer = columnNumber
+        Do While remaining > 0
+            remaining -= 1
+            columnName = ChrW(AscW("A"c) + (remaining Mod 26)) & columnName
+            remaining \= 26
+        Loop
+        Return columnName & rowNumber.ToString(Globalization.CultureInfo.InvariantCulture)
     End Function
 
     Private Shared Function FromJsonCellValue(value As JsonNode) As Object

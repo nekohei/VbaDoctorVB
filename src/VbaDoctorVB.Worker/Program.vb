@@ -104,6 +104,23 @@ Module Program
                                     GetRequiredString(arguments, "Address"),
                                     GetRequiredArray(arguments, "Values")),
                                 excelService)
+                        Case "ExportSheetToJson"
+                            response = CreateResponse(
+                                id,
+                                True,
+                                "Worksheet data was exported as JSON.",
+                                excelService.ExportSheetToJson(
+                                    GetOptionalString(arguments, "FilePath", String.Empty),
+                                    GetOptionalString(arguments, "WorkbookName", String.Empty),
+                                    GetOptionalString(arguments, "SheetName", String.Empty),
+                                    GetOptionalInteger(arguments, "SheetIndex", 1),
+                                    GetOptionalBoolean(arguments, "IncludeEmptyCells", False),
+                                    GetOptionalBoolean(arguments, "IncludeFormulas", True),
+                                    GetOptionalBoolean(arguments, "IncludeText", True),
+                                    GetOptionalBoolean(arguments, "IncludeMergeInfo", True),
+                                    GetOptionalInteger(arguments, "MaxCells", 5000),
+                                    GetOptionalBoolean(arguments, "CloseAfterRead", True)),
+                                excelService)
                         Case "GetVbaCode"
                             response = CreateResponse(
                                 id,
@@ -260,12 +277,19 @@ Module Program
 
         If result IsNot Nothing Then
             For Each propertyItem As KeyValuePair(Of String, JsonNode) In result
-                If propertyItem.Key <> "Success" AndAlso propertyItem.Key <> "Message" Then
+                If propertyItem.Key <> "Success" AndAlso
+                    propertyItem.Key <> "Message" AndAlso
+                    propertyItem.Key <> "message" Then
                     response(propertyItem.Key) = CloneNode(propertyItem.Value)
                 End If
             Next
+            If result("Success") IsNot Nothing Then
+                response("Success") = result("Success").GetValue(Of Boolean)()
+            End If
             If result("Message") IsNot Nothing Then
                 response("Message") = result("Message").GetValue(Of String)()
+            ElseIf result("message") IsNot Nothing Then
+                response("Message") = result("message").GetValue(Of String)()
             End If
         End If
 
@@ -322,6 +346,17 @@ Module Program
             Return defaultValue
         End If
         Return arguments(propertyName).GetValue(Of Double)()
+    End Function
+
+    Private Function GetOptionalInteger(
+        arguments As JsonObject,
+        propertyName As String,
+        defaultValue As Integer) As Integer
+
+        If arguments Is Nothing OrElse arguments(propertyName) Is Nothing Then
+            Return defaultValue
+        End If
+        Return arguments(propertyName).GetValue(Of Integer)()
     End Function
 
     Private Function GetOptionalStringArray(

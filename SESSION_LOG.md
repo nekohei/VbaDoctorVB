@@ -506,3 +506,38 @@ cwd = 'C:\Users\1784\Source\Repos\VBnet\VbaDoctorVB'
 - 実ブックへの反映とVBAコンパイルをVB.NET版VbaDoctorで確認した。DB処理および実運用の保存マクロは実行していない。
 - VbaDoctorへ`GetRangeValues`と`SetRangeValues`を追加し、テスト専用ブックで読取り、書込み、`Save=False`による破棄を確認した。
 - 検証済みバイナリは通常のDebug実行先へ配備済み。MCP親プロセスを停止しているため、次回利用前にVS Codeを再起動して再接続する。
+
+# 2026-12-18 Target workbook concurrency safety
+
+- `SyncFromSource` and `ApplyVbaSourceToWorkbook` now fail fast when the target workbook is already open or locked.
+- VBA changes are prepared in a same-directory working copy instead of directly modifying the target.
+- Immediately before commit, the target is checked again for an external lock and compared with its initial size, last-write time, and SHA-256 hash.
+- If the target is opened or changed during processing, the original remains untouched and the response reports the conflict plus the retained working-copy path when available.
+- Safe commit requires `CloseAfter=true` / `CloseAfterApply=true`.
+- Release solution build and Debug Worker build completed with 0 warnings and 0 errors.
+- An exclusive-lock smoke test returned `Success=false` / `target_already_open`, left the target hash unchanged, and started no Excel process.
+
+## 2026-12-18: Ribbon XML source management
+
+- Added `GetRibbonXml` and `SetRibbonXml` for existing `customUI/customUI.xml` and `customUI14/customUI14.xml` package entries without starting Excel.
+- Added `SyncRibbonToSource` and `SyncRibbonFromSource`.
+- Ribbon source is stored below `<source>/ribbon` while retaining package-shaped `customUI` / `customUI14` subdirectories.
+- Export preserves the original XML bytes in the working tree and records encoding, BOM, line ending, and SHA-256 in `ribbon-manifest.json`.
+- A scoped `ribbon/.gitattributes` keeps non-UTF-8 XML in its workbook encoding in the working tree while Git stores normalized UTF-8 text.
+- Import verifies well-formed XML, supported package paths, source containment, and manifest encoding/BOM consistency.
+- Ribbon updates replace existing entries only; creating new custom UI parts and their package relationships remains out of scope.
+- `SetRibbonXml` and `SyncRibbonFromSource` create a local workbook version before replacement and reject open or locked workbooks. `CloseIfOpen=True` can save and close a workbook owned by VbaDoctorVB first.
+- A synthetic `.xlsm` ZIP fixture verified tool registration, UTF-8 Japanese XML reading, byte-identical source export, manifest/Git attribute generation, source import, automatic version backup, direct XML replacement, and malformed XML rejection without launching Excel.
+- A temporary-output build completed with 0 warnings and 0 errors. After confirming that the connected old MCP had no Worker or owned Excel process, it was stopped and the normal Debug output was rebuilt successfully with 0 warnings and 0 errors.
+
+## 2026-12-21: Worksheet JSON export
+
+- Added `ExportSheetToJson` with the C# tool's PascalCase contract.
+- The tool accepts either `FilePath` or `WorkbookName`, selects a sheet by name or 1-based index, and supports optional empty cells, formulas, displayed text, merge information, `MaxCells`, and close-after-read behavior.
+- `FilePath` opens the workbook with macros force-disabled. `CloseAfterRead` closes only a workbook opened by that call and never closes a workbook that was already owned and open.
+- `UsedRange.Value2` and formulas are retrieved in bulk to reduce COM calls. Per-cell COM access is limited to displayed text and merge information when requested.
+- Response keys use PascalCase. Error-looking displayed text is marked with `IsError` and `ErrorText` to make Excel error cells easier to identify.
+- A temporary-output solution build completed with 0 warnings and 0 errors.
+- JSON-RPC smoke tests confirmed the published schema and rejected `MaxCells=0`, `SheetIndex=0`, and calls missing both workbook selectors without starting Excel.
+- Excel was not launched because no explicit real-Excel test permission was given.
+- Two connected old MCP parent processes had no Worker children or owned Excel processes, so they were stopped and the normal Debug output was rebuilt successfully with 0 warnings and 0 errors.

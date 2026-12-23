@@ -38,6 +38,7 @@ The server reads one JSON-RPC request per line from standard input and writes re
 - `ListVbaModules`: lists VBA components in an open Excel workbook.
 - `GetRangeValues`: reads up to 10,000 cells from an open workbook as a two-dimensional JSON array.
 - `SetRangeValues`: writes a two-dimensional JSON array to up to 10,000 cells without saving the workbook automatically.
+- `ExportSheetToJson`: reads a worksheet `UsedRange` as AI-oriented JSON with optional formulas, displayed text, merge details, empty cells, and a configurable output limit. A workbook opened by file path is opened with macros force-disabled.
 - `GetVbaCode`: reads the code in a VBA component.
 - `SetVbaCode`: replaces the code in a VBA component; known VBE reset confirmations are approved by default and `DoctorTimeout` is configurable.
 - `AddVbaModule`: adds a standard or class module.
@@ -50,6 +51,10 @@ The server reads one JSON-RPC request per line from standard input and writes re
 - `SyncFromSource`: opens the workbook with macros force-disabled, converts UTF-8 source files to CP932 temporary files, and imports them into a workbook.
 - `ApplyVbaSourceToWorkbook`: opens the workbook with macros force-disabled and applies a source directory, with optional ASCII temporary-file handling. `UseAsciiTempPath=true` requires `CloseAfterApply=true`.
 - `CreateWorkbookFromVbaSource`: creates a new `.xlsm` from a VBA source directory without overwriting an existing file.
+- `GetRibbonXml`: reads both `customUI/customUI.xml` and `customUI14/customUI14.xml` from an Office workbook package without starting Excel.
+- `SetRibbonXml`: validates and replaces an existing ribbon XML entry while preserving its encoding and BOM, after creating a local workbook version.
+- `SyncRibbonToSource`: exports ribbon XML byte-for-byte under `<source>/ribbon`, together with an encoding manifest and scoped Git attributes.
+- `SyncRibbonFromSource`: validates and imports the managed ribbon source after creating a local workbook version.
 - `CheckEncoding`: reports source encodings and characters that cannot be represented in CP932.
 - `CheckVbaGitAttributes`: checks the standard VBA `.gitattributes` rules.
 - `EnsureVbaGitAttributes`: creates or updates the standard VBA `.gitattributes` rules while preserving unrelated lines.
@@ -68,6 +73,20 @@ The VBA component tools require Excel's normal permission to access the VBA proj
 `SyncToSource` keeps `.bas`, `.cls`, `.frm`, and `.dcm` files in CP932 so they can be imported into the VBE manually. UserForm `.frx` files remain binary. Existing source files that no longer correspond to workbook components are reported as `orphaned` and are not deleted automatically. The standard `.gitattributes` rules use `working-tree-encoding=CP932`: VBA text stays CP932 with CRLF in the working tree, while Git stores its normalized text representation as UTF-8 in the index.
 
 `SyncFromSource`, `ApplyVbaSourceToWorkbook`, and `CreateWorkbookFromVbaSource` reject text that cannot be represented in CP932 before handing source files to the VBE. Document-module `.dcm` files update the matching workbook or worksheet code module instead of replacing that component. New workbooks must use the `.xlsm` extension and existing destination files are never overwritten.
+
+Ribbon source uses a package-shaped layout so both Office ribbon generations remain distinguishable:
+
+```text
+src/ribbon/
+  .gitattributes
+  ribbon-manifest.json
+  customUI/customUI.xml
+  customUI14/customUI14.xml
+```
+
+`SyncRibbonToSource` preserves the workbook entry's bytes in the working tree. Its scoped `.gitattributes` converts non-UTF-8 XML (for example CP932) to UTF-8 in the Git index and restores the original encoding on checkout. `SyncRibbonFromSource` requires the source encoding and BOM to continue matching the manifest. It replaces existing package entries only; adding a new ribbon part is intentionally excluded because that also requires package relationship and content-type changes.
+
+`SyncFromSource` and `ApplyVbaSourceToWorkbook` require their close-after option to remain enabled. They first verify that the target workbook is not open or locked, apply changes to a working copy, then verify the target again before replacing it. They also compare the target file's size, last-write time, and SHA-256 hash to detect concurrent changes. On conflict, the original workbook is not modified. Results use `target_already_open`, `target_opened_during_operation`, or `target_changed_during_operation`; conflicts detected after a working copy is created include `working_copy_path` so the prepared copy can be inspected.
 
 While a Worker command is running, the parent checks owned Excel processes for native dialogs every 200 ms. Known VBE reset confirmation dialogs are clicked only when `ConfirmKnownVbeDialogs` is explicitly enabled. An unknown VBA dialog terminates the Worker while retaining the owned Excel PID for inspection or explicit recovery.
 

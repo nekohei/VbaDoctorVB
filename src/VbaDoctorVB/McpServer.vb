@@ -18,10 +18,12 @@ Public NotInheritable Class McpServer
     Private ReadOnly _output As TextWriter
     Private ReadOnly _worker As New WorkerProcessClient()
     Private ReadOnly _workbookVersions As New WorkbookVersionStore()
+    Private ReadOnly _ribbonXml As RibbonXmlStore
 
     Public Sub New(input As TextReader, output As TextWriter)
         _input = input
         _output = output
+        _ribbonXml = New RibbonXmlStore(_workbookVersions)
     End Sub
 
     Public Async Function RunAsync() As Task
@@ -165,6 +167,14 @@ Public NotInheritable Class McpServer
             {"FileName", "SheetName", "Address"},
             requiredArrayArguments:={"Values"}))
         tools.Add(CreateToolDefinition(
+            "ExportSheetToJson",
+            "ワークシートのUsedRangeをAI読解向けJSONとして読み取ります。FilePath指定時はマクロを無効化して開きます。",
+            Array.Empty(Of String)(),
+            {"IncludeEmptyCells", "IncludeFormulas", "IncludeText", "IncludeMergeInfo", "CloseAfterRead"},
+            optionalStringArguments:={"FilePath", "WorkbookName", "SheetName"},
+            numberArguments:={"DoctorTimeout"},
+            integerArguments:={"SheetIndex", "MaxCells"}))
+        tools.Add(CreateToolDefinition(
             "GetVbaCode",
             "Excelブックの指定VBAモジュールからコードを取得します。",
             {"FileName", "ModuleName"}))
@@ -232,6 +242,26 @@ Public NotInheritable Class McpServer
             {"UseAsciiTempPath", "ConfirmKnownVbeDialogs"},
             numberArguments:={"DoctorTimeout"}))
         tools.Add(CreateToolDefinition(
+            "GetRibbonXml",
+            "Excelブック内のcustomUI/customUI.xmlとcustomUI14/customUI14.xmlを読み取ります。",
+            {"FilePath"}))
+        tools.Add(CreateToolDefinition(
+            "SetRibbonXml",
+            "既存のリボンXMLを検証して置換します。置換前にブック本体をローカル履歴へ自動退避します。",
+            {"FilePath", "Xml"},
+            {"CloseIfOpen"},
+            optionalStringArguments:={"Entry", "RepositoryPath"}))
+        tools.Add(CreateToolDefinition(
+            "SyncRibbonToSource",
+            "ブック内のリボンXMLを元の文字コードのままsrc/ribbon相当のサブフォルダへ書き出します。",
+            {"FilePath", "SourceDirectory"}))
+        tools.Add(CreateToolDefinition(
+            "SyncRibbonFromSource",
+            "ribbon-manifest.jsonで管理されたリボンXMLを検証してブックへ戻します。反映前に自動退避します。",
+            {"FilePath", "SourceDirectory"},
+            {"CloseIfOpen"},
+            optionalStringArguments:={"RepositoryPath"}))
+        tools.Add(CreateToolDefinition(
             "CheckEncoding",
             "VBAソースファイルの文字コードとCP932へ変換可能かを検査します。",
             {"SourceDirectory"}))
@@ -283,6 +313,7 @@ Public NotInheritable Class McpServer
         Optional booleanArguments As String() = Nothing,
         Optional optionalStringArguments As String() = Nothing,
         Optional numberArguments As String() = Nothing,
+        Optional integerArguments As String() = Nothing,
         Optional stringArrayArguments As String() = Nothing,
         Optional requiredArrayArguments As String() = Nothing) As JsonObject
 
@@ -312,6 +343,13 @@ Public NotInheritable Class McpServer
             For Each argumentName As String In numberArguments
                 properties(argumentName) = New JsonObject From {
                     {"type", "number"}
+                }
+            Next
+        End If
+        If integerArguments IsNot Nothing Then
+            For Each argumentName As String In integerArguments
+                properties(argumentName) = New JsonObject From {
+                    {"type", "integer"}
                 }
             Next
         End If
@@ -432,6 +470,24 @@ Public NotInheritable Class McpServer
                             {"Values", GetRequiredArrayArgument(arguments, "Values").DeepClone()}
                         },
                         TimeSpan.FromSeconds(15)).ConfigureAwait(False))
+            Case "ExportSheetToJson"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "ExportSheetToJson",
+                        New JsonObject From {
+                            {"FilePath", GetOptionalStringArgument(arguments, "FilePath", String.Empty)},
+                            {"WorkbookName", GetOptionalStringArgument(arguments, "WorkbookName", String.Empty)},
+                            {"SheetName", GetOptionalStringArgument(arguments, "SheetName", String.Empty)},
+                            {"SheetIndex", GetOptionalIntegerArgument(arguments, "SheetIndex", 1)},
+                            {"IncludeEmptyCells", GetOptionalBooleanArgument(arguments, "IncludeEmptyCells", False)},
+                            {"IncludeFormulas", GetOptionalBooleanArgument(arguments, "IncludeFormulas", True)},
+                            {"IncludeText", GetOptionalBooleanArgument(arguments, "IncludeText", True)},
+                            {"IncludeMergeInfo", GetOptionalBooleanArgument(arguments, "IncludeMergeInfo", True)},
+                            {"MaxCells", GetOptionalIntegerArgument(arguments, "MaxCells", 5000)},
+                            {"CloseAfterRead", GetOptionalBooleanArgument(arguments, "CloseAfterRead", True)}
+                        },
+                        TimeSpan.FromSeconds(
+                            GetOptionalDoubleArgument(arguments, "DoctorTimeout", 20.0))).ConfigureAwait(False))
             Case "GetVbaCode"
                 Return WorkerToolText(
                     Await _worker.ExecuteCommandAsync(
@@ -586,6 +642,40 @@ Public NotInheritable Class McpServer
                             arguments,
                             "ConfirmKnownVbeDialogs",
                             True)).ConfigureAwait(False))
+            Case "GetRibbonXml"
+                Return ToolText(
+                    _ribbonXml.GetRibbonXml(
+                        GetRequiredStringArgument(arguments, "FilePath")).ToJsonString(CompactJson),
+                    isError:=False)
+            Case "SetRibbonXml"
+                Dim setRibbonPath As String = GetRequiredStringArgument(arguments, "FilePath")
+                Dim setRibbonClosed As Boolean = Await CloseOwnedWorkbookIfRequestedAsync(
+                    setRibbonPath,
+                    GetOptionalBooleanArgument(arguments, "CloseIfOpen", False)).ConfigureAwait(False)
+                Dim setRibbonResult As JsonObject = _ribbonXml.SetRibbonXml(
+                    setRibbonPath,
+                    GetRequiredStringArgument(arguments, "Xml", allowEmpty:=True),
+                    GetOptionalStringArgument(arguments, "Entry", String.Empty),
+                    GetOptionalStringArgument(arguments, "RepositoryPath", String.Empty))
+                setRibbonResult("ClosedOwnedWorkbook") = setRibbonClosed
+                Return ToolText(setRibbonResult.ToJsonString(CompactJson), isError:=False)
+            Case "SyncRibbonToSource"
+                Return ToolText(
+                    _ribbonXml.SyncToSource(
+                        GetRequiredStringArgument(arguments, "FilePath"),
+                        GetRequiredStringArgument(arguments, "SourceDirectory")).ToJsonString(CompactJson),
+                    isError:=False)
+            Case "SyncRibbonFromSource"
+                Dim syncRibbonPath As String = GetRequiredStringArgument(arguments, "FilePath")
+                Dim syncRibbonClosed As Boolean = Await CloseOwnedWorkbookIfRequestedAsync(
+                    syncRibbonPath,
+                    GetOptionalBooleanArgument(arguments, "CloseIfOpen", False)).ConfigureAwait(False)
+                Dim syncRibbonResult As JsonObject = _ribbonXml.SyncFromSource(
+                    syncRibbonPath,
+                    GetRequiredStringArgument(arguments, "SourceDirectory"),
+                    GetOptionalStringArgument(arguments, "RepositoryPath", String.Empty))
+                syncRibbonResult("ClosedOwnedWorkbook") = syncRibbonClosed
+                Return ToolText(syncRibbonResult.ToJsonString(CompactJson), isError:=False)
             Case "CheckEncoding"
                 Return ToolText(
                     VbaSourceEncoding.CheckDirectory(
@@ -628,6 +718,52 @@ Public NotInheritable Class McpServer
         End Select
     End Function
 
+    Private Async Function CloseOwnedWorkbookIfRequestedAsync(
+        filePath As String,
+        closeIfOpen As Boolean) As Task(Of Boolean)
+
+        If Not closeIfOpen Then
+            Return False
+        End If
+
+        Dim fullPath As String = Path.GetFullPath(filePath)
+        Dim listResult As JsonObject = Await _worker.ExecuteCommandAsync(
+            "ListOpenFiles",
+            Nothing,
+            TimeSpan.FromSeconds(15)).ConfigureAwait(False)
+        Dim workbooks As JsonArray = TryCast(listResult("Excel"), JsonArray)
+        If workbooks Is Nothing Then
+            Return False
+        End If
+
+        For Each workbookNode As JsonNode In workbooks
+            Dim workbook As JsonObject = TryCast(workbookNode, JsonObject)
+            If workbook Is Nothing OrElse workbook("Path") Is Nothing OrElse workbook("Name") Is Nothing Then
+                Continue For
+            End If
+            If String.Equals(
+                Path.GetFullPath(workbook("Path").GetValue(Of String)()),
+                fullPath,
+                StringComparison.OrdinalIgnoreCase) Then
+
+                Dim closeResult As JsonObject = Await _worker.ExecuteCommandAsync(
+                    "CloseFile",
+                    New JsonObject From {
+                        {"FileName", workbook("Name").GetValue(Of String)()},
+                        {"Save", True}
+                    },
+                    TimeSpan.FromSeconds(30)).ConfigureAwait(False)
+                If closeResult("Success") Is Nothing OrElse
+                    Not closeResult("Success").GetValue(Of Boolean)() Then
+                    Throw New IOException("The owned workbook could not be closed before changing ribbon XML.")
+                End If
+                Return True
+            End If
+        Next
+
+        Return False
+    End Function
+
     Private Shared Function GetOptionalBooleanArgument(
         arguments As JsonObject,
         argumentName As String,
@@ -663,6 +799,17 @@ Public NotInheritable Class McpServer
             Throw New ArgumentOutOfRangeException(argumentName, "The timeout must be greater than zero.")
         End If
         Return value
+    End Function
+
+    Private Shared Function GetOptionalIntegerArgument(
+        arguments As JsonObject,
+        argumentName As String,
+        defaultValue As Integer) As Integer
+
+        If arguments Is Nothing OrElse arguments(argumentName) Is Nothing Then
+            Return defaultValue
+        End If
+        Return arguments(argumentName).GetValue(Of Integer)()
     End Function
 
     Private Shared Function GetRequiredStringArgument(
