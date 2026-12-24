@@ -201,6 +201,16 @@ Public NotInheritable Class McpServer
             "CheckDialog",
             "VbaDoctorVBが所有するExcelプロセスのダイアログを確認します。"))
         tools.Add(CreateToolDefinition(
+            "DismissDialog",
+            "所有Excelに属する確認済みダイアログの指定ボタンを押し、必要なら入力欄へ文字を設定します。",
+            {"ButtonText"},
+            optionalStringArguments:={"InputText"},
+            integerRequiredArguments:={"DialogHwnd"}))
+        tools.Add(CreateToolDefinition(
+            "Screenshot",
+            "所有ExcelプロセスのメインウィンドウをPNGとして保存します。",
+            {"SavePath"}))
+        tools.Add(CreateToolDefinition(
             "RunMacro",
             "ExcelブックのVBAマクロをWorkerのSTAスレッドで同期実行します。TimeoutまたはDoctorTimeout超過時はWorkerを終了し、Excelは復旧用に残します。",
             {"FileName", "MacroName"},
@@ -315,7 +325,8 @@ Public NotInheritable Class McpServer
         Optional numberArguments As String() = Nothing,
         Optional integerArguments As String() = Nothing,
         Optional stringArrayArguments As String() = Nothing,
-        Optional requiredArrayArguments As String() = Nothing) As JsonObject
+        Optional requiredArrayArguments As String() = Nothing,
+        Optional integerRequiredArguments As String() = Nothing) As JsonObject
 
         Dim properties As New JsonObject()
         Dim required As New JsonArray()
@@ -366,6 +377,14 @@ Public NotInheritable Class McpServer
                 properties(argumentName) = New JsonObject From {
                     {"type", "array"},
                     {"items", New JsonObject From {{"type", "array"}}}
+                }
+                required.Add(argumentName)
+            Next
+        End If
+        If integerRequiredArguments IsNot Nothing Then
+            For Each argumentName As String In integerRequiredArguments
+                properties(argumentName) = New JsonObject From {
+                    {"type", "integer"}
                 }
                 required.Add(argumentName)
             Next
@@ -546,6 +565,27 @@ Public NotInheritable Class McpServer
             Case "CheckDialog"
                 Return WorkerToolText(
                     Await _worker.GetDialogStatusAsync().ConfigureAwait(False))
+            Case "DismissDialog"
+                Dim dialogHwnd As Long
+                If arguments Is Nothing OrElse arguments("DialogHwnd") Is Nothing Then
+                    Throw New ArgumentException("DialogHwnd is required.", "DialogHwnd")
+                End If
+                dialogHwnd = arguments("DialogHwnd").GetValue(Of Long)()
+                Return WorkerToolText(
+                    _worker.DismissDialog(
+                        dialogHwnd,
+                        GetRequiredStringArgument(arguments, "ButtonText"),
+                        If(arguments IsNot Nothing AndAlso arguments("InputText") IsNot Nothing,
+                            arguments("InputText").GetValue(Of String)(),
+                            Nothing)))
+            Case "Screenshot"
+                Return WorkerToolText(
+                    Await _worker.ExecuteCommandAsync(
+                        "Screenshot",
+                        New JsonObject From {
+                            {"SavePath", GetRequiredStringArgument(arguments, "SavePath")}
+                        },
+                        TimeSpan.FromSeconds(30)).ConfigureAwait(False))
             Case "RunMacro"
                 Dim macroTimeoutSeconds As Double = Math.Max(
                     0.1,

@@ -44,6 +44,8 @@ dotnet .\src\VbaDoctorVB\bin\Debug\net10.0-windows\VbaDoctorVB.dll
 - `AddVbaModule`: 標準モジュールまたはクラスモジュールを追加します。
 - `RemoveVbaModule`: ドキュメントモジュール以外のVBAコンポーネントを削除します。
 - `CheckDialog`: 所有Excelが表示しているネイティブダイアログを報告します。
+- `DismissDialog`: 所有Excelに属するダイアログだけを検証し、指定ボタンを押して任意のEditへ文字を設定します。
+- `Screenshot`: 所有Excelプロセスの可視・非最小化メインウィンドウをPNGとして保存します。PrintWindowが失敗した場合は、接続モニタごとにウィンドウとの交差領域を撮影し、複数モニタと負座標を扱います。フォールバック撮影は画面上に重なる他ウィンドウも写る場合があります。
 - `RunMacro`: Excel VBAマクロをWorkerのSTAスレッドで同期実行します。`Timeout`または`DoctorTimeout`超過時はWorkerだけを終了します。
 - `GetMacroResult`: 互換性のため、保存された直近のマクロ実行結果をRequest IDで返します。
 - `CompileVbaProject`: UI Automationを優先し、SendKeysをフォールバックとしてVBAプロジェクトをコンパイルします。

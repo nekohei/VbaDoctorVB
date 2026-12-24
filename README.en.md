@@ -46,6 +46,8 @@ The server reads one JSON-RPC request per line from standard input and writes re
 - `AddVbaModule`: adds a standard or class module.
 - `RemoveVbaModule`: removes a non-document VBA component.
 - `CheckDialog`: reports native dialogs owned by VbaDoctorVB's Excel process.
+- `DismissDialog`: validates that a dialog belongs to an owned Excel process, enters text in the first Edit when requested, and clicks the exact button text.
+- `Screenshot`: saves the owned Excel process's visible, non-minimized main window as a PNG. If PrintWindow fails, it captures the window's intersection with each connected monitor, including multi-monitor layouts and negative coordinates. The fallback can include other windows covering Excel.
 - `RunMacro`: runs an Excel VBA macro synchronously on the Worker's STA thread. Exceeding `Timeout` or `DoctorTimeout` terminates only the Worker.
 - `GetMacroResult`: retained for compatibility and returns a recently stored macro result by request ID.
 - `CompileVbaProject`: initializes the workbook's VBA project, then compiles it through the VBE using UI Automation with a SendKeys fallback. If the VBE compile command is disabled because the project is already compiled, it returns `Status=Ok` and `Reason=AlreadyCompiled`. VBE preparation failures include `Stage` and `ErrorCode`.

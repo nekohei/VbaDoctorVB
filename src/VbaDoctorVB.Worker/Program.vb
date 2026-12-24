@@ -228,6 +228,14 @@ Module Program
                                 excelService.CompileVbaProject(
                                     GetRequiredString(arguments, "FileName")),
                                 excelService)
+                        Case "Screenshot"
+                            response = CreateResponse(
+                                id,
+                                True,
+                                "Excel window screenshot was requested.",
+                                excelService.Screenshot(
+                                    GetRequiredString(arguments, "SavePath")),
+                                excelService)
                         Case "Shutdown"
                             excelService.Shutdown()
                             response = CreateResponse(id, True, "Worker is shutting down.", Nothing, excelService)

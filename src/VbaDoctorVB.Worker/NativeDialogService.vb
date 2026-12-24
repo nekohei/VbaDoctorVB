@@ -83,6 +83,95 @@ Public NotInheritable Class NativeDialogService
         Return clicked
     End Function
 
+    Public Shared Function DismissDialog(
+        dialogHwnd As IntPtr,
+        buttonText As String,
+        inputText As String,
+        processIds As IEnumerable(Of Integer)) As JsonObject
+
+        Dim allowed As New HashSet(Of UInteger)()
+        For Each processId As Integer In processIds
+            If processId > 0 Then
+                allowed.Add(CUInt(processId))
+            End If
+        Next
+
+        If dialogHwnd = IntPtr.Zero OrElse Not IsWindowVisible(dialogHwnd) Then
+            Return CreateDismissError("DialogNotVisible", "The dialog handle is not visible.")
+        End If
+        If Not String.Equals(GetWindowClassName(dialogHwnd), "#32770", StringComparison.Ordinal) Then
+            Return CreateDismissError("InvalidDialogType", "The handle is not a visible dialog window.")
+        End If
+
+        Dim dialogProcessId As UInteger
+        GetWindowThreadProcessId(dialogHwnd, dialogProcessId)
+        If Not allowed.Contains(dialogProcessId) Then
+            Return CreateDismissError("DialogNotOwned", "The dialog does not belong to an Excel process owned by VbaDoctorVB.")
+        End If
+
+        Dim editHandle As IntPtr = IntPtr.Zero
+        Dim buttonHandle As IntPtr = IntPtr.Zero
+        EnumChildWindows(
+            dialogHwnd,
+            Function(childHandle As IntPtr, parameter As IntPtr) As Boolean
+                Dim className As String = GetWindowClassName(childHandle)
+                Dim text As String = GetWindowText(childHandle)
+                If editHandle = IntPtr.Zero AndAlso className = "Edit" Then
+                    editHandle = childHandle
+                End If
+                If buttonHandle = IntPtr.Zero AndAlso className = "Button" AndAlso text = buttonText Then
+                    buttonHandle = childHandle
+                End If
+                Return editHandle = IntPtr.Zero OrElse buttonHandle = IntPtr.Zero
+            End Function,
+            IntPtr.Zero)
+
+        If buttonHandle = IntPtr.Zero Then
+            Return CreateDismissError("ButtonNotFound", $"Button was not found: {buttonText}")
+        End If
+
+        Dim textEntered As Boolean = False
+        If inputText IsNot Nothing Then
+            If editHandle = IntPtr.Zero Then
+                Return CreateDismissError("EditNotFound", "InputText was specified but the dialog has no Edit control.")
+            End If
+
+            Dim result As IntPtr
+            If SendMessageTimeout(
+                editHandle,
+                &HC,
+                IntPtr.Zero,
+                inputText,
+                AbortIfHung,
+                MessageTimeoutMilliseconds,
+                result) = IntPtr.Zero Then
+
+                Return CreateDismissError("SetTextFailed", "The dialog input text could not be set.")
+            End If
+            textEntered = True
+        End If
+
+        If Not PostMessage(buttonHandle, ButtonClickMessage, IntPtr.Zero, IntPtr.Zero) Then
+            Return CreateDismissError("ButtonClickFailed", "The specified dialog button could not be clicked.")
+        End If
+
+        Return New JsonObject From {
+            {"Success", True},
+            {"Status", "Dismissed"},
+            {"Hwnd", dialogHwnd.ToInt64()},
+            {"ButtonClicked", buttonText},
+            {"TextEntered", textEntered}
+        }
+    End Function
+
+    Private Shared Function CreateDismissError(status As String, message As String) As JsonObject
+        Return New JsonObject From {
+            {"Success", False},
+            {"Status", status},
+            {"Message", message}
+        }
+    End Function
+
     Private Shared Function AnalyzeDialog(dialogHandle As IntPtr, processId As UInteger) As JsonObject
         Dim messages As New List(Of String)()
         Dim buttons As New JsonArray()
@@ -220,6 +309,17 @@ Public NotInheritable Class NativeDialogService
         message As Integer,
         wordParameter As Integer,
         longParameter As StringBuilder,
+        flags As UInteger,
+        timeout As UInteger,
+        ByRef result As IntPtr) As IntPtr
+    End Function
+
+    <DllImport("user32.dll", EntryPoint:="SendMessageTimeoutW", CharSet:=CharSet.Unicode, SetLastError:=True)>
+    Private Shared Function SendMessageTimeout(
+        windowHandle As IntPtr,
+        message As Integer,
+        wordParameter As IntPtr,
+        <MarshalAs(UnmanagedType.LPWStr)> longParameter As String,
         flags As UInteger,
         timeout As UInteger,
         ByRef result As IntPtr) As IntPtr

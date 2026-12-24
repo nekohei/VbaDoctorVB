@@ -195,6 +195,18 @@ Public NotInheritable Class WorkerProcessClient
         End Try
     End Function
 
+    Public Function DismissDialog(dialogHwnd As Long, buttonText As String, inputText As String) As JsonObject
+        Dim integerProcessIds As New List(Of Integer)()
+        For Each processIdNode As JsonNode In GetAliveOwnedOfficeProcessIds()
+            integerProcessIds.Add(processIdNode.GetValue(Of Integer)())
+        Next
+        Return NativeDialogService.DismissDialog(
+            New IntPtr(dialogHwnd),
+            buttonText,
+            inputText,
+            integerProcessIds)
+    End Function
+
     Public Async Function RecoverExcelAsync(killEvenWithOpenWorkbooks As Boolean) As Task(Of JsonObject)
         Await _gate.WaitAsync().ConfigureAwait(False)
         Try

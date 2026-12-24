@@ -10,6 +10,8 @@ Imports System.Security.Cryptography
 Imports System.Text.Json
 Imports System.Text.Json.Nodes
 Imports System.Threading
+Imports System.Drawing
+Imports System.Drawing.Imaging
 
 Public NotInheritable Class ExcelComService
     Implements IDisposable
@@ -41,6 +43,33 @@ Public NotInheritable Class ExcelComService
         windowHandle As IntPtr,
         ByRef processId As UInteger) As UInteger
     End Function
+
+    <DllImport("user32.dll", SetLastError:=True)>
+    Private Shared Function GetWindowRect(windowHandle As IntPtr, ByRef rect As RECT) As Boolean
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Shared Function IsWindowVisible(windowHandle As IntPtr) As Boolean
+    End Function
+
+    <DllImport("user32.dll")>
+    Private Shared Function IsIconic(windowHandle As IntPtr) As Boolean
+    End Function
+
+    <DllImport("user32.dll", SetLastError:=True)>
+    Private Shared Function PrintWindow(
+        windowHandle As IntPtr,
+        deviceContextHandle As IntPtr,
+        flags As UInteger) As Boolean
+    End Function
+
+    <StructLayout(LayoutKind.Sequential)>
+    Private Structure RECT
+        Public Left As Integer
+        Public Top As Integer
+        Public Right As Integer
+        Public Bottom As Integer
+    End Structure
 
     Private ReadOnly _workbooks As New Dictionary(Of String, WorkbookEntry)(StringComparer.Ordinal)
     Private ReadOnly _macroResults As New Dictionary(Of String, MacroResultEntry)(StringComparer.Ordinal)
@@ -199,6 +228,159 @@ Public NotInheritable Class ExcelComService
             {"OwnedExcelProcessIds", GetOfficeProcessIds()},
             {"Processes", processItems},
             {"OpenWorkbooks", CreateOpenWorkbookArray()}
+        }
+    End Function
+
+    Public Function Screenshot(savePath As String) As JsonObject
+        If String.IsNullOrWhiteSpace(savePath) Then
+            Throw New ArgumentException("SavePath is required.", NameOf(savePath))
+        End If
+        If Not _ownedExcelPid.HasValue Then
+            Return New JsonObject From {
+                {"Success", False},
+                {"Status", "ExcelNotRunning"},
+                {"Message", "VbaDoctorVB does not own a running Excel process."}
+            }
+        End If
+
+        Dim resolvedPath As String = Path.GetFullPath(savePath)
+        Dim directoryPath As String = Path.GetDirectoryName(resolvedPath)
+        If String.IsNullOrWhiteSpace(directoryPath) Then
+            Throw New ArgumentException("SavePath must include a directory.", NameOf(savePath))
+        End If
+
+        Dim windowHandle As IntPtr = IntPtr.Zero
+        Try
+            Using excelProcess As Process = Process.GetProcessById(_ownedExcelPid.Value)
+                windowHandle = excelProcess.MainWindowHandle
+            End Using
+        Catch ex As ArgumentException
+            Return New JsonObject From {
+                {"Success", False},
+                {"Status", "ExcelNotRunning"},
+                {"Message", "The owned Excel process is no longer running."}
+            }
+        End Try
+
+        If windowHandle = IntPtr.Zero Then
+            Return New JsonObject From {
+                {"Success", False},
+                {"Status", "WindowNotFound"},
+                {"Message", "The owned Excel process has no main window handle."}
+            }
+        End If
+
+        Dim windowProcessId As UInteger
+        GetWindowThreadProcessId(windowHandle, windowProcessId)
+        If windowProcessId <> CUInt(_ownedExcelPid.Value) Then
+            Return New JsonObject From {
+                {"Success", False},
+                {"Status", "WindowNotOwned"},
+                {"Message", "The main window handle does not belong to the owned Excel process."}
+            }
+        End If
+        If Not IsWindowVisible(windowHandle) Then
+            Return New JsonObject From {
+                {"Success", False},
+                {"Status", "WindowNotVisible"},
+                {"Message", "The owned Excel window is not visible."}
+            }
+        End If
+        If IsIconic(windowHandle) Then
+            Return New JsonObject From {
+                {"Success", False},
+                {"Status", "WindowMinimized"},
+                {"Message", "The owned Excel window is minimized."}
+            }
+        End If
+
+        Dim rect As RECT
+        If Not GetWindowRect(windowHandle, rect) Then
+            Return New JsonObject From {
+                {"Success", False},
+                {"Status", "WindowBoundsUnavailable"},
+                {"Message", "Excel window bounds could not be retrieved."}
+            }
+        End If
+        Dim width As Integer = rect.Right - rect.Left
+        Dim height As Integer = rect.Bottom - rect.Top
+        If width <= 0 OrElse height <= 0 Then
+            Return New JsonObject From {
+                {"Success", False},
+                {"Status", "InvalidWindowBounds"},
+                {"Message", "Excel window has invalid bounds."}
+            }
+        End If
+
+        Dim resolvedWindow As New Rectangle(rect.Left, rect.Top, width, height)
+        Dim monitorIntersections As New List(Of Rectangle)()
+        Dim coveredArea As Long
+        Dim screens() As System.Windows.Forms.Screen = System.Windows.Forms.Screen.AllScreens
+        Dim seenMonitorBounds As New HashSet(Of Rectangle)()
+        For Each monitor As System.Windows.Forms.Screen In screens
+            If Not seenMonitorBounds.Add(monitor.Bounds) Then
+                Continue For
+            End If
+            Dim overlap As Rectangle = Rectangle.Intersect(resolvedWindow, monitor.Bounds)
+            If overlap.Width > 0 AndAlso overlap.Height > 0 Then
+                monitorIntersections.Add(overlap)
+                coveredArea += CLng(overlap.Width) * overlap.Height
+            End If
+        Next
+
+        Dim totalArea As Long = CLng(width) * height
+        If monitorIntersections.Count = 0 Then
+            Return New JsonObject From {
+                {"Success", False},
+                {"Status", "WindowOutsideDisplays"},
+                {"Message", "The Excel window does not intersect any connected display."}
+            }
+        End If
+
+        Dim captureMethod As String = "PrintWindow"
+        Using bitmap As New Bitmap(width, height, PixelFormat.Format32bppArgb)
+            Using graphics As Graphics = Graphics.FromImage(bitmap)
+                Dim deviceContext As IntPtr = graphics.GetHdc()
+                Dim printed As Boolean
+                Try
+                    printed = PrintWindow(windowHandle, deviceContext, 3UI)
+                Finally
+                    graphics.ReleaseHdc(deviceContext)
+                End Try
+
+                If Not printed Then
+                    If coveredArea <> totalArea Then
+                        Return New JsonObject From {
+                            {"Success", False},
+                            {"Status", "WindowPartiallyOutsideDisplays"},
+                            {"Message", "PrintWindow failed and the visible monitor bounds do not cover the whole Excel window."},
+                            {"MonitorCount", screens.Length},
+                            {"IntersectingMonitorCount", monitorIntersections.Count}
+                        }
+                    End If
+
+                    captureMethod = "PerMonitorScreenFallback"
+                    For Each overlap As Rectangle In monitorIntersections
+                        graphics.CopyFromScreen(
+                            overlap.Location,
+                            New Point(overlap.Left - resolvedWindow.Left, overlap.Top - resolvedWindow.Top),
+                            overlap.Size,
+                            CopyPixelOperation.SourceCopy)
+                    Next
+                End If
+            End Using
+            Directory.CreateDirectory(directoryPath)
+            bitmap.Save(resolvedPath, ImageFormat.Png)
+        End Using
+
+        Return New JsonObject From {
+            {"Success", True},
+            {"Status", "Captured"},
+            {"Path", resolvedPath},
+            {"Size", $"{width}x{height}"},
+            {"CaptureMethod", captureMethod},
+            {"MonitorCount", screens.Length},
+            {"IntersectingMonitorCount", monitorIntersections.Count}
         }
     End Function
 
